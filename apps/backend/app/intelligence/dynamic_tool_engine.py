@@ -483,7 +483,10 @@ class DynamicToolEngine:
                         })
                         continue
                     else:
-                        is_valid, val_msg = approval_manager.validate_and_consume_approval(
+                        # Pre-flight check: Verify approval token validity WITHOUT consuming it.
+                        # Single-use atomic consumption is performed exclusively by UnifiedToolRegistry
+                        # immediately prior to physical dispatch.
+                        is_valid, val_msg = approval_manager.verify_approval(
                             approval_token=approval_token,
                             tool_name=tool_name,
                             arguments=arguments,

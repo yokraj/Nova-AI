@@ -11,7 +11,8 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.session import get_db
-from app.identity.infrastructure.rbac import PermissionChecker
+from app.identity.infrastructure.rbac import PermissionChecker, ROLE_PERMISSIONS
+from app.security.secret_redactor import sanitize_and_bound_tool_output
 from app.inference.repository import InferenceRepository
 from app.inference.service import (
     InferenceService,
@@ -41,16 +42,26 @@ require_inference_stream = Depends(PermissionChecker("inference:stream"))
 require_inference_admin = Depends(PermissionChecker("inference:admin"))
 
 
-@router.post("/chat", response_model=ChatInferenceResponse, status_code=status.HTTP_200_OK, dependencies=[require_inference_chat])
-async def chat_inference(request: ChatInferenceRequest, db: AsyncSession = Depends(get_db)) -> Any:
+@router.post("/chat", response_model=ChatInferenceResponse, status_code=status.HTTP_200_OK)
+async def chat_inference(
+    request: ChatInferenceRequest,
+    db: AsyncSession = Depends(get_db),
+    claims: dict = Depends(PermissionChecker("inference:chat")),
+) -> Any:
     """Executes chat completion request through model routing and GPU scheduling."""
+    user_id = claims.get("user_id")
     service = InferenceService(repository=InferenceRepository(db))
-    return await service.execute_chat(request)
+    return await service.execute_chat(request, user_id=user_id)
 
 
-@router.post("/stream", dependencies=[require_inference_stream])
-async def stream_inference(request: ChatInferenceRequest, db: AsyncSession = Depends(get_db)) -> Any:
+@router.post("/stream")
+async def stream_inference(
+    request: ChatInferenceRequest,
+    db: AsyncSession = Depends(get_db),
+    claims: dict = Depends(PermissionChecker("inference:stream")),
+) -> Any:
     """Streams SSE token completion chunks for prompt query."""
+    user_id = claims.get("user_id")
     service = StreamingService(repository=InferenceRepository(db))
     model = request.model or "qwen3:8b"
     provider = request.provider or "ollama"
@@ -64,6 +75,8 @@ async def stream_inference(request: ChatInferenceRequest, db: AsyncSession = Dep
             system_prompt=request.system_prompt,
             max_tokens=request.max_tokens,
             use_deterministic_tools=request.use_deterministic_tools,
+            approval_token=request.approval_token,
+            user_id=user_id,
         ):
             yield f"data: {chunk['text']}\n\n"
 
@@ -112,11 +125,20 @@ async def get_inference_health(db: AsyncSession = Depends(get_db)) -> Any:
 @router.post(
     "/approvals/{approval_id}/approve",
     response_model=ApprovalActionResponse,
-    dependencies=[require_inference_chat],
 )
-async def approve_tool_execution(approval_id: str) -> Any:
-    """Approves a pending sensitive tool execution request."""
-    success, msg = approval_manager.approve(approval_id)
+async def approve_tool_execution(
+    approval_id: str,
+    claims: dict = Depends(PermissionChecker("inference:chat")),
+) -> Any:
+    """Approves a pending sensitive tool execution request for the authenticated user."""
+    user_id = claims.get("user_id")
+    role = claims.get("role", "user")
+    is_admin = "inference:admin" in ROLE_PERMISSIONS.get(role, set())
+    success, msg = approval_manager.approve(
+        approval_id=approval_id,
+        user_id=user_id,
+        is_admin=is_admin,
+    )
     if not success:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -133,11 +155,20 @@ async def approve_tool_execution(approval_id: str) -> Any:
 @router.post(
     "/approvals/{approval_id}/reject",
     response_model=ApprovalActionResponse,
-    dependencies=[require_inference_chat],
 )
-async def reject_tool_execution(approval_id: str) -> Any:
-    """Rejects a pending sensitive tool execution request."""
-    success, msg = approval_manager.reject(approval_id)
+async def reject_tool_execution(
+    approval_id: str,
+    claims: dict = Depends(PermissionChecker("inference:chat")),
+) -> Any:
+    """Rejects a pending sensitive tool execution request for the authenticated user."""
+    user_id = claims.get("user_id")
+    role = claims.get("role", "user")
+    is_admin = "inference:admin" in ROLE_PERMISSIONS.get(role, set())
+    success, msg = approval_manager.reject(
+        approval_id=approval_id,
+        user_id=user_id,
+        is_admin=is_admin,
+    )
     if not success:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -153,16 +184,21 @@ async def reject_tool_execution(approval_id: str) -> Any:
 @router.get(
     "/approvals/pending",
     response_model=List[PendingApprovalItem],
-    dependencies=[require_inference_chat],
 )
-async def list_pending_approvals() -> Any:
-    """Lists all active pending sensitive action approvals awaiting authorization."""
-    pending = approval_manager.list_pending()
+async def list_pending_approvals(
+    claims: dict = Depends(PermissionChecker("inference:chat")),
+) -> Any:
+    """Lists active pending sensitive action approvals for the authenticated user or all if admin."""
+    user_id = claims.get("user_id")
+    role = claims.get("role", "user")
+    is_admin = "inference:admin" in ROLE_PERMISSIONS.get(role, set())
+    query_user_id = None if is_admin else user_id
+    pending = approval_manager.list_pending(user_id=query_user_id)
     return [
         PendingApprovalItem(
             approval_id=rec.approval_id,
             tool_name=rec.tool_name,
-            arguments=rec.arguments,
+            arguments=sanitize_and_bound_tool_output(rec.arguments),
             action_description=rec.action_description,
             user_id=rec.user_id,
             created_at=rec.created_at,

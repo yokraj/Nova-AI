@@ -52,7 +52,9 @@ class InferenceService:
         self.agent_engine = AgentExecutionEngine()
         logger.info("inference_service_initialized")
 
-    async def execute_chat(self, request: ChatInferenceRequest) -> ChatInferenceResponse:
+    async def execute_chat(
+        self, request: ChatInferenceRequest, user_id: Optional[str] = None
+    ) -> ChatInferenceResponse:
         """Executes chat completion request through deterministic routing, GPU scheduling, and provider execution."""
         t0 = time.perf_counter()
 
@@ -164,6 +166,7 @@ class InferenceService:
                     max_rounds=5,
                     time_budget_sec=60.0,
                     approval_token=request.approval_token,
+                    user_id=user_id,
                 )
             finally:
                 if not gpu_res["fallback_to_cpu"]:
@@ -400,6 +403,8 @@ class StreamingService:
         system_prompt: Optional[str] = None,
         max_tokens: Optional[int] = None,
         use_deterministic_tools: bool = True,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Generates streaming tokens with deterministic shortcut for exact arithmetic and document grounding."""
         # Check Unified Agent Execution Engine for operational tasks and security checks
@@ -414,7 +419,11 @@ class StreamingService:
             TaskIntent.CODE_ANALYSIS,
         ):
             plan = self.agent_engine.create_plan(prompt, task_analysis)
-            report = await self.agent_engine.execute_plan(plan)
+            report = await self.agent_engine.execute_plan(
+                plan,
+                approval_token=approval_token,
+                user_id=user_id,
+            )
             lines = report.final_output.split("\n")
             for idx, line in enumerate(lines):
                 yield {"token_index": idx, "text": line + "\n", "is_final": False}

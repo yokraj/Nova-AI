@@ -848,6 +848,14 @@ class UnifiedToolRegistry:
 
     def _handle_create_file(self, file_path: str, content: str) -> Dict[str, Any]:
         resolved = self.guard.resolve_workspace_path(file_path)
+        if resolved == self.guard.root_dir or resolved in self.guard.root_dir.parents:
+            raise WorkspaceSecurityException(
+                f"Security Violation: Target path '{file_path}' resolves to workspace root and cannot be written as a file."
+            )
+        if resolved.is_dir():
+            raise WorkspaceSecurityException(
+                f"Security Violation: Target path '{file_path}' is an existing directory."
+            )
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
         size = resolved.stat().st_size

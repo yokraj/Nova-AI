@@ -124,12 +124,28 @@ class ServerApprovalManager:
         )
         return record
 
-    def approve(self, approval_id: str, user_id: Optional[str] = None) -> Tuple[bool, str]:
-        """Marks a pending approval as APPROVED by the authenticated user."""
+    def approve(
+        self,
+        approval_id: str,
+        user_id: Optional[str] = None,
+        is_admin: bool = False,
+    ) -> Tuple[bool, str]:
+        """Marks a pending approval as APPROVED by the authenticated user or admin."""
         self._cleanup_expired()
         record = self._approvals.get(approval_id)
         if not record:
-            return False, f"Approval ID '{approval_id}' not found or has expired."
+            return False, f"Approval ID '{approval_id}' not found or access denied."
+
+        # Strict ownership check: Fail closed if not owned by user and not admin
+        if record.user_id and user_id and record.user_id != user_id and not is_admin:
+            logger.warning(
+                "approval_user_mismatch",
+                approval_id=approval_id,
+                record_user=record.user_id,
+                request_user=user_id,
+            )
+            # Uniform error message prevents approval ID enumeration
+            return False, f"Approval ID '{approval_id}' not found or access denied."
 
         if record.is_expired() or record.status == ApprovalStatus.EXPIRED:
             record.status = ApprovalStatus.EXPIRED
@@ -141,31 +157,76 @@ class ServerApprovalManager:
         if record.status == ApprovalStatus.REJECTED:
             return False, f"Approval ID '{approval_id}' was previously rejected."
 
-        if record.user_id and user_id and record.user_id != user_id:
-            logger.warning(
-                "approval_user_mismatch",
-                approval_id=approval_id,
-                record_user=record.user_id,
-                request_user=user_id,
-            )
-            return False, "Access denied: approval was not requested by this user."
-
         record.status = ApprovalStatus.APPROVED
-        logger.info("approval_granted", approval_id=approval_id, tool_name=record.tool_name, user_id=user_id)
+        logger.info("approval_granted", approval_id=approval_id, tool_name=record.tool_name, user_id=user_id, is_admin=is_admin)
         return True, f"Approval granted for tool '{record.tool_name}'."
 
-    def reject(self, approval_id: str, user_id: Optional[str] = None) -> Tuple[bool, str]:
+    def reject(
+        self,
+        approval_id: str,
+        user_id: Optional[str] = None,
+        is_admin: bool = False,
+    ) -> Tuple[bool, str]:
         """Explicitly rejects a pending approval."""
+        self._cleanup_expired()
         record = self._approvals.get(approval_id)
         if not record:
-            return False, f"Approval ID '{approval_id}' not found or already purged."
+            return False, f"Approval ID '{approval_id}' not found or access denied."
 
-        if record.user_id and user_id and record.user_id != user_id:
-            return False, "Access denied: approval was not requested by this user."
+        if record.user_id and user_id and record.user_id != user_id and not is_admin:
+            return False, f"Approval ID '{approval_id}' not found or access denied."
 
         record.status = ApprovalStatus.REJECTED
-        logger.info("approval_rejected", approval_id=approval_id, tool_name=record.tool_name, user_id=user_id)
+        logger.info("approval_rejected", approval_id=approval_id, tool_name=record.tool_name, user_id=user_id, is_admin=is_admin)
         return True, f"Approval for tool '{record.tool_name}' has been rejected."
+
+    def verify_approval(
+        self,
+        approval_token: Optional[str],
+        tool_name: str,
+        arguments: Dict[str, Any],
+        user_id: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Checks whether approval token is authentic and valid WITHOUT consuming it.
+        
+        Used by DynamicToolEngine for pre-flight checking so that single-use consumption
+        is performed exclusively by UnifiedToolRegistry immediately before physical execution.
+        """
+        if not approval_token:
+            return False, f"Action '{tool_name}' requires explicit human approval, but no approval token was provided."
+
+        self._cleanup_expired()
+        record = self._approvals.get(approval_token)
+        if not record:
+            return False, f"Invalid or non-existent approval token '{approval_token}'."
+
+        if record.is_expired() or record.status == ApprovalStatus.EXPIRED:
+            record.status = ApprovalStatus.EXPIRED
+            return False, f"Approval token '{approval_token}' has expired."
+
+        if record.status == ApprovalStatus.CONSUMED:
+            return False, f"Approval token '{approval_token}' has already been consumed (replay attack prevented)."
+
+        if record.status == ApprovalStatus.REJECTED:
+            return False, f"Approval token '{approval_token}' was rejected by the user."
+
+        if record.status != ApprovalStatus.APPROVED:
+            return False, f"Approval token '{approval_token}' is currently '{record.status.value}', not APPROVED."
+
+        if record.tool_name != tool_name:
+            return False, f"Security Error: Approval token was issued for tool '{record.tool_name}', not '{tool_name}'."
+
+        current_args_hash = canonicalize_arguments_hash(arguments)
+        if record.arguments_hash != current_args_hash:
+            return False, (
+                f"Security Error: Arguments for tool '{tool_name}' have been altered since approval was granted. "
+                f"Authorization revoked."
+            )
+
+        if record.user_id and user_id and record.user_id != user_id:
+            return False, "Security Error: Approval token does not belong to the current authenticated user session."
+
+        return True, "Approval token is valid and unconsumed."
 
     def validate_and_consume_approval(
         self,

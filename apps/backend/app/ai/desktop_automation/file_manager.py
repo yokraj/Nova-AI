@@ -83,6 +83,13 @@ class FileManager:
                 raise FileNotFoundError(f"Source file not found: '{src}'")
             if not dest:
                 raise ValueError("Destination path required for move operation.")
+            root_canonical = self.guard.root_dir.resolve()
+            src_canonical = src.resolve()
+            if src_canonical == root_canonical or src_canonical in root_canonical.parents:
+                raise WorkspaceSecurityException(
+                    f"Security Violation: Target path '{source_path}' is the workspace root or an ancestor directory "
+                    f"and cannot be moved."
+                )
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(src, dest)
             bytes_transferred = dest.stat().st_size
@@ -102,6 +109,14 @@ class FileManager:
         elif op in ("delete", "remove"):
             if not src.exists():
                 raise FileNotFoundError(f"Source file not found: '{src}'")
+            # Strict protection: Workspace root and ancestor directories cannot be deleted
+            root_canonical = self.guard.root_dir.resolve()
+            src_canonical = src.resolve()
+            if src_canonical == root_canonical or src_canonical in root_canonical.parents:
+                raise WorkspaceSecurityException(
+                    f"Security Violation: Target path '{source_path}' is the workspace root or an ancestor directory "
+                    f"and cannot be deleted or removed."
+                )
             bytes_transferred = src.stat().st_size
             if src.is_file():
                 src.unlink()

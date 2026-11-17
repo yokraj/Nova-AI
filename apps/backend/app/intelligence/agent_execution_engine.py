@@ -589,7 +589,8 @@ class AgentExecutionEngine:
         plan: ExecutionPlan,
         max_steps: int = 15,
         time_budget_sec: float = 60.0,
-        is_user_approved: bool = False,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> AgentExecutionReport:
         """Executes the plan sequentially with dependency checks, real verification, and timeout boundaries."""
         t0 = time.perf_counter()
@@ -680,7 +681,8 @@ class AgentExecutionEngine:
             result = await self.tools.execute_tool(
                 name=step.tool_name,
                 arguments=step.arguments,
-                is_user_approved=is_user_approved,
+                approval_token=approval_token,
+                user_id=user_id,
             )
             step.completed_at = time.time()
             step.result = result
