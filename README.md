@@ -1,3 +1,5 @@
+![NOVA AI — Your Personal AI. Your Desktop. Your Control.](assets/banners/nova-ai-readme-banner.png)
+
 # Nova AI - The Universal AI Operating Layer
 
 Nova AI is an enterprise-grade, application-agnostic operating layer designed to control and understand software environments via natural language, voice commands, screen vision, and automated workflow orchestrations.

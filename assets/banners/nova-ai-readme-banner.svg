@@ -1,0 +1,202 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" fill="none">
+  <defs>
+    <linearGradient id="background" x1="120" y1="80" x2="1740" y2="1040" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#050B16"/>
+      <stop offset=".52" stop-color="#07111F"/>
+      <stop offset="1" stop-color="#080A18"/>
+    </linearGradient>
+    <radialGradient id="ambientLeft" cx="0" cy="0" r="1" gradientTransform="matrix(500 0 0 430 285 430)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#087DA8" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#087DA8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ambientCenter" cx="0" cy="0" r="1" gradientTransform="matrix(450 0 0 300 963 448)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#123E73" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#123E73" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ambientRight" cx="0" cy="0" r="1" gradientTransform="matrix(400 0 0 330 1550 448)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#214A9A" stop-opacity=".15"/>
+      <stop offset="1" stop-color="#214A9A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="brandGradient" x1="740" y1="330" x2="1160" y2="470" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8AEAFF"/>
+      <stop offset=".48" stop-color="#56B8FF"/>
+      <stop offset=".78" stop-color="#8D8BFF"/>
+      <stop offset="1" stop-color="#C29AFF"/>
+    </linearGradient>
+    <linearGradient id="orbShell" x1="167" y1="291" x2="407" y2="566" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B9F7FF" stop-opacity=".82"/>
+      <stop offset=".2" stop-color="#43D8FF" stop-opacity=".38"/>
+      <stop offset=".56" stop-color="#196CBA" stop-opacity=".13"/>
+      <stop offset=".82" stop-color="#753FFF" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#65E6FF" stop-opacity=".74"/>
+    </linearGradient>
+    <radialGradient id="orbCore" cx="0" cy="0" r="1" gradientTransform="matrix(0 164 -164 0 286 424)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1A84C4" stop-opacity=".38"/>
+      <stop offset=".56" stop-color="#082A53" stop-opacity=".79"/>
+      <stop offset="1" stop-color="#050A18" stop-opacity=".98"/>
+    </radialGradient>
+    <linearGradient id="orbArc" x1="172" y1="343" x2="393" y2="503" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B8F8FF" stop-opacity=".9"/>
+      <stop offset=".42" stop-color="#35D8FF" stop-opacity=".7"/>
+      <stop offset="1" stop-color="#9D72FF" stop-opacity=".55"/>
+    </linearGradient>
+    <linearGradient id="panelStroke" x1="1275" y1="290" x2="1779" y2="636" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#69DDFB" stop-opacity=".32"/>
+      <stop offset=".5" stop-color="#759CFF" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#9C7DFF" stop-opacity=".24"/>
+    </linearGradient>
+    <linearGradient id="waveGradient" x1="0" y1="0" x2="1920" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#23D5F5" stop-opacity="0"/>
+      <stop offset=".2" stop-color="#23D5F5" stop-opacity=".48"/>
+      <stop offset=".48" stop-color="#577EFF" stop-opacity=".57"/>
+      <stop offset=".76" stop-color="#27C9F0" stop-opacity=".43"/>
+      <stop offset="1" stop-color="#23D5F5" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="softGlow" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <filter id="smallGlow" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+    <filter id="panelShadow" x="1200" y="238" width="650" height="475" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse">
+      <feFlood flood-opacity="0" result="BackgroundImageFix"/>
+      <feColorMatrix in="SourceAlpha" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+      <feOffset dy="18"/>
+      <feGaussianBlur stdDeviation="22"/>
+      <feColorMatrix values="0 0 0 0 0 0 0 0 0 0.02 0 0 0 0 0.08 0 0 0 0.5 0"/>
+      <feBlend in2="BackgroundImageFix" result="effect1_dropShadow"/>
+      <feBlend in="SourceGraphic" in2="effect1_dropShadow" result="shape"/>
+    </filter>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#9CC8FF" fill-opacity=".09"/>
+    </pattern>
+  </defs>
+
+  <rect width="1920" height="1080" fill="url(#background)"/>
+  <rect width="1920" height="1080" fill="url(#grid)" opacity=".34"/>
+  <rect width="1920" height="1080" fill="url(#ambientLeft)"/>
+  <rect width="1920" height="1080" fill="url(#ambientCenter)"/>
+  <rect width="1920" height="1080" fill="url(#ambientRight)"/>
+
+  <path d="M0 700H1920" stroke="#8DCBFF" stroke-opacity=".06"/>
+  <path d="M960 170V688" stroke="#8DCBFF" stroke-opacity=".055" stroke-dasharray="2 12"/>
+  <circle cx="960" cy="440" r="326" stroke="#8DCBFF" stroke-opacity=".045"/>
+  <circle cx="960" cy="440" r="286" stroke="#8DCBFF" stroke-opacity=".035" stroke-dasharray="2 14"/>
+
+  <g aria-label="Holographic Nova orb">
+    <ellipse cx="288" cy="585" rx="145" ry="15" fill="#18C9F4" fill-opacity=".25" filter="url(#softGlow)"/>
+    <ellipse cx="288" cy="585" rx="96" ry="5" fill="#8CEFFF" fill-opacity=".28"/>
+    <circle cx="286" cy="426" r="175" fill="#10C8F6" fill-opacity=".08" filter="url(#softGlow)"/>
+    <circle cx="286" cy="426" r="151" fill="#061326" fill-opacity=".58" stroke="#54DFFB" stroke-opacity=".4" stroke-width="1.5"/>
+    <circle cx="286" cy="426" r="143" fill="url(#orbCore)" stroke="url(#orbShell)" stroke-width="8"/>
+    <circle cx="286" cy="426" r="131" stroke="#9CF6FF" stroke-opacity=".28" stroke-width="1"/>
+    <path d="M155 416C165 340 220 285 294 282C356 279 405 326 420 385" stroke="url(#orbArc)" stroke-width="2.2" stroke-linecap="round" opacity=".8"/>
+    <path d="M155 444C168 517 227 566 294 568C361 570 414 521 420 466" stroke="url(#orbArc)" stroke-width="2.2" stroke-linecap="round" opacity=".76"/>
+    <path d="M172 355C207 320 256 304 307 307C357 310 393 336 409 370" stroke="#78E9FF" stroke-opacity=".31" stroke-width="1"/>
+    <path d="M168 481C197 526 243 548 292 547C341 546 380 528 405 494" stroke="#7D91FF" stroke-opacity=".34" stroke-width="1"/>
+    <ellipse cx="286" cy="426" rx="107" ry="142" stroke="#7DEEFF" stroke-opacity=".14"/>
+    <ellipse cx="286" cy="426" rx="142" ry="72" transform="rotate(-31 286 426)" stroke="#98F5FF" stroke-opacity=".32" stroke-width="1.5"/>
+    <ellipse cx="286" cy="426" rx="142" ry="72" transform="rotate(31 286 426)" stroke="#8B83FF" stroke-opacity=".22" stroke-width="1"/>
+    <path d="M201 408C214 384 239 370 267 368C284 367 298 372 310 380" stroke="#44DFFF" stroke-opacity=".35" stroke-width="1"/>
+    <path d="M359 444C348 472 328 490 301 498" stroke="#887BFF" stroke-opacity=".4" stroke-width="1"/>
+    <circle cx="186" cy="381" r="3" fill="#B5F8FF"/>
+    <circle cx="390" cy="478" r="2.5" fill="#A9A3FF"/>
+    <circle cx="341" cy="308" r="2" fill="#CBF9FF"/>
+    <circle cx="224" cy="535" r="2" fill="#7DEAFF"/>
+    <circle cx="286" cy="426" r="65" fill="#1D8CCB" fill-opacity=".13" filter="url(#smallGlow)"/>
+    <path d="M245 420C252 413 262 413 269 420" stroke="#C1F9FF" stroke-width="3.3" stroke-linecap="round"/>
+    <path d="M303 420C310 413 320 413 327 420" stroke="#C1F9FF" stroke-width="3.3" stroke-linecap="round"/>
+    <path d="M263 448C276 457 296 457 309 448" stroke="#A8F5FF" stroke-opacity=".88" stroke-width="2.4" stroke-linecap="round"/>
+    <circle cx="257" cy="420" r="10" fill="#48D8FF" fill-opacity=".38" filter="url(#smallGlow)"/>
+    <circle cx="315" cy="420" r="10" fill="#48D8FF" fill-opacity=".38" filter="url(#smallGlow)"/>
+  </g>
+
+  <g aria-label="Nova AI brand">
+    <path d="M727 384L727 496L748 496L748 419L810 496L833 496L833 384L812 384L812 461L750 384L727 384Z" fill="#65DFFF" fill-opacity=".16" filter="url(#smallGlow)"/>
+    <path d="M727 384L727 496L748 496L748 419L810 496L833 496L833 384L812 384L812 461L750 384L727 384Z" fill="url(#brandGradient)"/>
+    <path d="M727 384V496M833 384V496" stroke="#D3FAFF" stroke-opacity=".5" stroke-width="1"/>
+    <text x="858" y="468" fill="#F2F7FF" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="94" font-weight="600" letter-spacing="3">NOVA</text>
+    <text x="1147" y="464" fill="url(#brandGradient)" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="52" font-weight="500" letter-spacing="1">AI</text>
+    <text x="961" y="542" fill="#D6E4F6" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="24" font-weight="400" letter-spacing=".15" text-anchor="middle">Your Personal AI. Your Desktop. Your Control.</text>
+    <path d="M820 574H1102" stroke="url(#brandGradient)" stroke-opacity=".56" stroke-width="1"/>
+    <circle cx="810" cy="574" r="2" fill="#67DBFF" fill-opacity=".8"/>
+    <circle cx="1112" cy="574" r="2" fill="#A99AFF" fill-opacity=".8"/>
+  </g>
+
+  <g filter="url(#panelShadow)" aria-label="Nova Assistant chat window">
+    <rect x="1278" y="292" width="500" height="354" rx="22" fill="#0B1423" fill-opacity=".9" stroke="url(#panelStroke)" stroke-width="1.4"/>
+    <path d="M1279 314C1279 301.85 1288.85 292 1301 292H1755C1767.15 292 1777 301.85 1777 314V357H1279V314Z" fill="#111E31" fill-opacity=".78"/>
+    <path d="M1279 357H1777" stroke="#93B6E7" stroke-opacity=".12"/>
+    <circle cx="1306" cy="324" r="5" fill="#FA7288" fill-opacity=".9"/>
+    <circle cx="1326" cy="324" r="5" fill="#F3C66A" fill-opacity=".9"/>
+    <circle cx="1346" cy="324" r="5" fill="#65D6A3" fill-opacity=".9"/>
+    <path d="M1380 315L1380 333L1397 324L1380 315Z" fill="url(#brandGradient)"/>
+    <text x="1408" y="330" fill="#E8F2FF" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="15" font-weight="550" letter-spacing=".2">Nova Assistant</text>
+    <circle cx="1732" cy="324" r="3.5" fill="#67E7B5"/>
+    <text x="1718" y="329" fill="#8CA3BF" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="11" text-anchor="end">READY</text>
+
+    <text x="1310" y="389" fill="#7187A5" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="11" font-weight="600" letter-spacing="1.5">YOU</text>
+    <rect x="1423" y="372" width="321" height="76" rx="14" fill="#14243A" stroke="#79B8FF" stroke-opacity=".12"/>
+    <text x="1443" y="402" fill="#E9F2FF" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="16" font-weight="400">Open Excel and create a</text>
+    <text x="1443" y="426" fill="#E9F2FF" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="16" font-weight="400">new spreadsheet.</text>
+
+    <circle cx="1322" cy="489" r="13" fill="#0D334B" stroke="#52D8F4" stroke-opacity=".58"/>
+    <path d="M1317 484V494L1326 484V494" stroke="#8AEAFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="1346" y="485" fill="#7187A5" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="11" font-weight="600" letter-spacing="1.5">NOVA</text>
+    <text x="1346" y="512" fill="#D7E8F8" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="15.5" font-weight="400">Opening Microsoft Excel...</text>
+    <circle cx="1522" cy="508" r="2" fill="#59D6F2" fill-opacity=".8"/>
+    <circle cx="1532" cy="508" r="2" fill="#59D6F2" fill-opacity=".55"/>
+    <circle cx="1542" cy="508" r="2" fill="#59D6F2" fill-opacity=".3"/>
+
+    <rect x="1304" y="554" width="448" height="62" rx="14" fill="#09121F" stroke="#8DB7E3" stroke-opacity=".16"/>
+    <text x="1324" y="591" fill="#6F849F" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="14">Ask Nova anything...</text>
+    <circle cx="1717" cy="585" r="18" fill="#103348" stroke="#4ECBEA" stroke-opacity=".48"/>
+    <path d="M1717 576V588M1712 583V585C1712 587.76 1714.24 590 1717 590C1719.76 590 1722 587.76 1722 585V583M1717 590V594M1713 594H1721" stroke="#94ECFF" stroke-width="1.4" stroke-linecap="round"/>
+  </g>
+
+  <g aria-label="NOVA AI feature highlights" font-family="Inter, Segoe UI, Arial, sans-serif">
+    <path d="M455 729H1465" stroke="#89BFEF" stroke-opacity=".09"/>
+    <g transform="translate(480 757)" stroke="#71DFF8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-17-12H17C20.3-12 23-9.3 23-6V8C23 11.3 20.3 14 17 14H-2L-13 22V14H-17C-20.3 14-23 11.3-23 8V-6C-23-9.3-20.3-12-17-12Z"/>
+      <path d="M-12-2H12M-12 5H5" opacity=".75"/>
+    </g>
+    <text x="480" y="815" fill="#C5D6EB" font-size="16" font-weight="450" text-anchor="middle">AI Conversation</text>
+
+    <g transform="translate(720 757)" stroke="#71DFF8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0-19V19M-7-15V15M7-12V12M14-7V7M-14-6V6"/>
+      <circle cx="0" cy="-19" r="2.5" fill="#07111F"/>
+    </g>
+    <text x="720" y="815" fill="#C5D6EB" font-size="16" font-weight="450" text-anchor="middle">Voice Assistant</text>
+
+    <g transform="translate(960 757)" stroke="#71DFF8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="-20" y="-16" width="40" height="27" rx="3"/>
+      <path d="M-27 19H27M-10 11V19M10 11V19"/>
+      <path d="M-7-8L7 6L10-1L17-4L-7-8Z" fill="#07111F"/>
+    </g>
+    <text x="960" y="815" fill="#C5D6EB" font-size="16" font-weight="450" text-anchor="middle">Desktop Automation</text>
+
+    <g transform="translate(1200 757)" stroke="#71DFF8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0-21L18-14V-2C18 9 10 17 0 22C-10 17-18 9-18-2V-14L0-21Z"/>
+      <path d="M-7 0L-2 5L8-6"/>
+    </g>
+    <text x="1200" y="815" fill="#C5D6EB" font-size="16" font-weight="450" text-anchor="middle">Privacy First</text>
+
+    <g transform="translate(1440 757)" stroke="#71DFF8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="-17" y="-17" width="34" height="34" rx="6"/>
+      <path d="M-7-24V-17M7-24V-17M-7 17V24M7 17V24M-24-7H-17M-24 7H-17M17-7H24M17 7H24"/>
+      <path d="M-7 2C-7-4-1-8 5-6C9-5 11-2 11 2C11 7 7 10 2 10H-6V4H-2C1 4 3 2 3-1" opacity=".9"/>
+    </g>
+    <text x="1440" y="815" fill="#C5D6EB" font-size="16" font-weight="450" text-anchor="middle">Local AI Intelligence</text>
+  </g>
+
+  <path d="M522 864H1398" stroke="#8DCBFF" stroke-opacity=".1"/>
+  <text x="960" y="923" fill="#EAF4FF" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="23" font-weight="550" letter-spacing="5" text-anchor="middle">THINK <tspan fill="#56D9F3" font-size="16">•</tspan> ASSIST <tspan fill="#8EA0FF" font-size="16">•</tspan> ACHIEVE</text>
+  <text x="960" y="971" fill="#8298B4" font-family="Inter, Segoe UI, Arial, sans-serif" font-size="14" font-weight="400" letter-spacing=".5" text-anchor="middle">Powered Locally <tspan fill="#59D6F2">•</tspan> Built for You</text>
+
+  <g opacity=".86">
+    <path d="M0 1034C232 977 367 1017 553 1037C756 1059 823 1033 1014 1008C1216 981 1377 1026 1532 1040C1691 1055 1797 1032 1920 1003" stroke="url(#waveGradient)" stroke-opacity=".4" stroke-width="1.2"/>
+    <path d="M0 1053C206 1004 379 1032 552 1051C730 1070 848 1051 1018 1030C1215 1005 1357 1045 1533 1057C1703 1069 1812 1052 1920 1027" stroke="url(#waveGradient)" stroke-opacity=".62" stroke-width="2"/>
+    <path d="M0 1071C244 1033 397 1047 578 1065C763 1084 888 1071 1044 1055C1237 1035 1395 1066 1557 1076C1712 1086 1837 1071 1920 1055" stroke="url(#waveGradient)" stroke-opacity=".3" stroke-width="1"/>
+    <path d="M186 1080C369 1055 463 1064 600 1077M1450 1077C1611 1085 1754 1073 1841 1059" stroke="url(#waveGradient)" stroke-opacity=".38" stroke-width="1"/>
+  </g>
+</svg>
