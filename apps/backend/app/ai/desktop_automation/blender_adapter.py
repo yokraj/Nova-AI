@@ -5,6 +5,7 @@ NEVER executes raw or arbitrary AI-generated Python strings directly.
 """
 
 from typing import Any, Dict, Optional, Tuple
+import json
 import os
 import re
 import tempfile

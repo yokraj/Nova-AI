@@ -271,7 +271,7 @@ def main():
     parser.add_argument("--pitch", type=float, default=1.08, help="Voice pitch factor (default 1.08 for youthful female voice)")
     parser.add_argument("--volume", type=float, default=100.0, help="Volume level (0-100)")
     parser.add_argument("--offline-only", action="store_true", help="Force local offline synthesis without internet")
-    parser.add_argument("--prefer-offline", action="store_true", help="Prioritize 100% local offline synthesis before online services")
+    parser.add_argument("--prefer-offline", action="store_true", help="Prioritize 100%% local offline synthesis before online services")
     parser.add_argument("--list-sapi-voices", action="store_true", help="Query and output installed Windows SAPI voices as JSON")
 
     args = parser.parse_args()

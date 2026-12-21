@@ -58,6 +58,12 @@ class LocalMemoryEngine:
     async def store_memory(self, content: str, memory_type: MemoryType, metadata: Optional[dict] = None) -> UUID:
         """Indexes content segments to RAG vector database."""
         vector = await self.embedding_mgr.embed_text(content)
+        if not self.embedding_mgr.validate_dimensions(vector):
+            from app.ai.memory.exceptions import EmbeddingError
+            raise EmbeddingError(
+                f"Refusing to store memory vector with incompatible dimension {len(vector)}; "
+                f"expected {self.embedding_mgr.expected_dimension}."
+            )
         
         meta = metadata or {}
         meta["memory_type"] = memory_type.value
