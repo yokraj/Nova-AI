@@ -4,7 +4,8 @@ Executes real browser control against local Chrome/Chromium binaries via CDP Web
 Does NOT rely on third-party cloud services or un-installed dependencies.
 """
 
-from typing import Any, Dict, List, Optional
+import secrets
+from typing import Any, Dict, List, Optional, Set
 import os
 import json
 import time
@@ -30,30 +31,67 @@ class ChromeCDPBrowserProvider:
         self._target_id: Optional[str] = None
         self._is_connected = False
         self._msg_id = 0
+        self._controller_grants: Set[str] = set()
+
+    def issue_controller_grant(self) -> str:
+        """Issues a short-lived capability grant for an already-approved BrowserController call."""
+        tok = secrets.token_hex(16)
+        self._controller_grants.add(tok)
+        return tok
+
+    def revoke_controller_grant(self, token: str) -> None:
+        """Revokes an active BrowserController session grant."""
+        self._controller_grants.discard(token)
 
     @staticmethod
     def find_chrome_executable() -> str:
-        """Finds chrome.exe on system path or standard Windows install paths."""
+        """Finds chrome.exe/msedge.exe strictly in trusted Windows installation folders."""
+        trusted_prefixes = (
+            os.path.normcase(r"C:\Program Files\Google\Chrome"),
+            os.path.normcase(r"C:\Program Files (x86)\Google\Chrome"),
+            os.path.normcase(os.path.expanduser(r"~\AppData\Local\Google\Chrome")),
+            os.path.normcase(r"C:\Program Files (x86)\Microsoft\Edge"),
+            os.path.normcase(r"C:\Program Files\Microsoft\Edge"),
+        )
         which_chrome = shutil.which("chrome") or shutil.which("google-chrome")
         if which_chrome:
-            return which_chrome
+            canon = os.path.normcase(os.path.realpath(which_chrome))
+            if any(canon.startswith(p + os.sep) for p in trusted_prefixes):
+                return os.path.realpath(which_chrome)
 
         candidates = [
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
             os.path.expanduser(r"~\AppData\Local\Google\Chrome\Application\chrome.exe"),
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         ]
         for path in candidates:
             if os.path.exists(path):
                 return path
 
-        raise FileNotFoundError("Chrome/Chromium executable not found on host system.")
+        raise FileNotFoundError("Trusted Chrome/Edge executable not found on host system.")
 
-    async def _ensure_browser_started(self) -> None:
-        """Launches Chrome binary with CDP remote debugging enabled if not already active."""
-        if self._is_connected and self._ws_url:
-            return
+    async def _ensure_browser_started(
+        self,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> None:
+        """Launches trusted Chrome binary with CDP only after ServerApprovalManager verification."""
+        if self._controller_grants:
+            if self._is_connected and self._ws_url:
+                return
+        else:
+            from app.ai.desktop_automation.security_engine import SecurityEngine
+            SecurityEngine().enforce_security_check(
+                action_name="open_application",
+                approval_token=approval_token,
+                arguments={"app_name": "chrome", "cdp_port": self.port},
+                user_id=user_id,
+                require_approval=True,
+            )
+            if self._is_connected and self._ws_url:
+                return
 
         chrome_exe = self.find_chrome_executable()
         cdp_http_url = f"http://127.0.0.1:{self.port}/json/version"
@@ -455,11 +493,13 @@ class ChromeCDPBrowserProvider:
         """Clicks element matching CSS selector, ID, placeholder, or text content."""
         grounding = await self.ground_element(selector)
         target_selector = grounding.get("selector", selector)
+        selector_js = json.dumps(str(target_selector))
 
         js_code = f"""
         (() => {{
-            const target = '{target_selector}';
-            let el = document.querySelector(target);
+            const target = {selector_js};
+            let el = null;
+            try {{ el = document.querySelector(target); }} catch (e) {{}}
             if (!el) {{
                 const all = Array.from(document.querySelectorAll("a, button, input, div, span, [role='button']"));
                 el = all.find(e => 
@@ -491,9 +531,10 @@ class ChromeCDPBrowserProvider:
         else:
             js_event = "click"
 
+        selector_js = json.dumps(str(selector))
         js_code = f"""
         (() => {{
-            const el = document.querySelector('{selector}');
+            const el = document.querySelector({selector_js});
             if (el) {{
                 el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
                 const evt = new MouseEvent('{js_event}', {{ bubbles: true, cancelable: true, view: window }});
@@ -509,9 +550,10 @@ class ChromeCDPBrowserProvider:
 
     async def clear_input(self, selector: str) -> bool:
         """Clears text inside input element."""
+        selector_js = json.dumps(str(selector))
         js_code = f"""
         (() => {{
-            const el = document.querySelector('{selector}');
+            const el = document.querySelector({selector_js});
             if (el) {{
                 el.value = '';
                 el.dispatchEvent(new Event('input', {{ bubbles: true }}));
@@ -541,11 +583,14 @@ class ChromeCDPBrowserProvider:
 
     async def select_option(self, selector: str, option_val: str) -> bool:
         """Selects option in select dropdown by value or text."""
+        selector_js = json.dumps(str(selector))
+        opt_js = json.dumps(str(option_val))
         js_code = f"""
         (() => {{
-            const sel = document.querySelector('{selector}');
+            const sel = document.querySelector({selector_js});
+            const optTarget = {opt_js};
             if (sel && sel.tagName.toLowerCase() === 'select') {{
-                let opt = Array.from(sel.options).find(o => o.value === '{option_val}' || o.text.trim().toLowerCase().includes('{option_val}'.toLowerCase()));
+                let opt = Array.from(sel.options).find(o => o.value === optTarget || o.text.trim().toLowerCase().includes(optTarget.toLowerCase()));
                 if (opt) {{
                     sel.value = opt.value;
                     sel.dispatchEvent(new Event('change', {{ bubbles: true }}));
@@ -559,9 +604,10 @@ class ChromeCDPBrowserProvider:
 
     async def set_checkbox(self, selector: str, checked: bool = True) -> bool:
         """Sets checkbox checked state."""
+        selector_js = json.dumps(str(selector))
         js_code = f"""
         (() => {{
-            const el = document.querySelector('{selector}');
+            const el = document.querySelector({selector_js});
             if (el) {{
                 if (el.checked !== {str(checked).lower()}) {{
                     el.click();
@@ -575,14 +621,15 @@ class ChromeCDPBrowserProvider:
 
     async def scroll_page(self, delta_x: int = 0, delta_y: int = 500) -> bool:
         """Scrolls page viewport by delta coordinates."""
-        js_code = f"window.scrollBy({delta_x}, {delta_y}); true;"
+        js_code = f"window.scrollBy({int(delta_x)}, {int(delta_y)}); true;"
         return bool(await self._evaluate_js(js_code))
 
     async def hover_element(self, selector: str) -> bool:
         """Triggers mouseover / mouseenter events on element."""
+        selector_js = json.dumps(str(selector))
         js_code = f"""
         (() => {{
-            const el = document.querySelector('{selector}');
+            const el = document.querySelector({selector_js});
             if (el) {{
                 const evt = new MouseEvent('mouseover', {{ bubbles: true, cancelable: true }});
                 el.dispatchEvent(evt);
@@ -595,11 +642,13 @@ class ChromeCDPBrowserProvider:
 
     async def fill_input(self, selector: str, value: str) -> bool:
         """Fills input target element with specified text string."""
-        escaped_val = value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
+        target_js = json.dumps(str(selector))
+        val_js = json.dumps(str(value))
         js_code = f"""
         (() => {{
-            const target = '{selector}';
-            let el = document.querySelector(target);
+            const target = {target_js};
+            let el = null;
+            try {{ el = document.querySelector(target); }} catch (e) {{}}
             if (!el) {{
                 const all = Array.from(document.querySelectorAll("input, textarea"));
                 el = all.find(e => 
@@ -611,7 +660,7 @@ class ChromeCDPBrowserProvider:
             }}
             if (el) {{
                 el.focus();
-                el.value = '{escaped_val}';
+                el.value = {val_js};
                 el.dispatchEvent(new Event('input', {{ bubbles: true }}));
                 el.dispatchEvent(new Event('change', {{ bubbles: true }}));
                 return true;
@@ -650,17 +699,20 @@ class ChromeCDPBrowserProvider:
         return bool(res)
 
     async def screenshot(self, output_path: str) -> str:
-        """Captures page viewport image via CDP Page.captureScreenshot and saves to disk."""
+        """Captures page viewport image via CDP Page.captureScreenshot and saves inside workspace."""
+        from app.security.workspace_guard import WorkspaceSecurityGuard
+
+        resolved_path = WorkspaceSecurityGuard().resolve_workspace_path(output_path)
         ws_url = await self._get_page_ws_url()
         res = await self._send_cdp("Page.captureScreenshot", {"format": "png"}, target_ws_url=ws_url)
         img_b64 = res.get("data", "")
 
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        with open(output_path, "wb") as f:
+        resolved_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(resolved_path, "wb") as f:
             f.write(base64.b64decode(img_b64))
 
-        logger.info("Saved CDP page screenshot", path=output_path)
-        return output_path
+        logger.info("Saved CDP page screenshot", path=str(resolved_path))
+        return str(resolved_path)
 
     async def extract_structured_info(self, goal_query: str) -> Dict[str, Any]:
         """Goal-oriented web information extraction targeting key evidence elements."""

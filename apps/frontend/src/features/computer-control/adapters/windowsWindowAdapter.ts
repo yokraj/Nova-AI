@@ -27,9 +27,8 @@ export class WindowsWindowAdapter {
       parameters: { processName },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: action === 'CLOSE_WINDOW' ? 'MEDIUM' : 'SAFE',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });

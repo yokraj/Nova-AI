@@ -193,7 +193,7 @@ async def list_pending_approvals(
     role = claims.get("role", "user")
     is_admin = "inference:admin" in ROLE_PERMISSIONS.get(role, set())
     query_user_id = None if is_admin else user_id
-    pending = approval_manager.list_pending(user_id=query_user_id)
+    pending = approval_manager.list_pending(user_id=query_user_id, include_all=is_admin)
     return [
         PendingApprovalItem(
             approval_id=rec.approval_id,

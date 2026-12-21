@@ -185,42 +185,117 @@ class UniversalDesktopAutomationEngine(IUniversalDesktopAutomationEngine):
         self.health_monitor = DesktopAutomationHealthMonitor()
         self.cache = DesktopAutomationCache(ttl_seconds=self.config.cache_ttl_seconds)
 
-    async def launch_app(self, app_name: str) -> ApplicationInfo:
-        """Launches application by name."""
+    async def launch_app(
+        self,
+        app_name: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> ApplicationInfo:
+        """Launches allowlisted application after ServerApprovalManager verification."""
+        self.security_engine.enforce_security_check(
+            action_name="open_application",
+            approval_token=approval_token,
+            arguments={"app_name": app_name},
+            user_id=user_id,
+            require_approval=True,
+        )
         app_info = self.application_launcher.launch_application(app_name)
         self.metrics_tracker.record_action_executed(verified=True)
         return app_info
 
-    async def activate_window(self, title: str) -> WindowInfo:
-        """Activates and brings target window to front."""
+    async def activate_window(
+        self,
+        title: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> WindowInfo:
+        """Activates target window after ServerApprovalManager verification."""
+        self.security_engine.enforce_security_check(
+            action_name="activate_window",
+            approval_token=approval_token,
+            arguments={"title": title},
+            user_id=user_id,
+            require_approval=True,
+        )
         win_info = self.window_manager.activate_window(title)
         self.metrics_tracker.record_action_executed(verified=True)
         return win_info
 
-    async def click_control(self, label: str, container_window: Optional[str] = None) -> AutomationResult:
-        """Semantic GUI click on target control using Accessibility/Vision."""
+    async def click_control(
+        self,
+        label: str,
+        container_window: Optional[str] = None,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> AutomationResult:
+        """Semantic GUI click on target control after ServerApprovalManager verification."""
+        self.security_engine.enforce_security_check(
+            action_name="mouse_click",
+            approval_token=approval_token,
+            arguments={"label": label, "container_window": container_window},
+            user_id=user_id,
+            require_approval=True,
+        )
         res = self.gui_automation.click_semantic_control(label, container_window)
         ver = self.verification_engine.verify_action_outcome(res.action_id, f"Clicked {label}")
         self.metrics_tracker.record_action_executed(verified=ver.verified)
         self.automation_history.record_result(res)
         return res
 
-    async def type_text(self, text: str, target_label: Optional[str] = None) -> AutomationResult:
-        """Types text into target input field or active window."""
+    async def type_text(
+        self,
+        text: str,
+        target_label: Optional[str] = None,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> AutomationResult:
+        """Types text after ServerApprovalManager verification."""
+        self.security_engine.enforce_security_check(
+            action_name="keyboard_type",
+            approval_token=approval_token,
+            arguments={"text": text, "target_label": target_label},
+            user_id=user_id,
+            require_approval=True,
+        )
         res = self.keyboard_controller.type_text(text)
         ver = self.verification_engine.verify_action_outcome(res.action_id, f"Typed text")
         self.metrics_tracker.record_action_executed(verified=ver.verified)
         self.automation_history.record_result(res)
         return res
 
-    async def open_url(self, url: str, browser: str = "chrome") -> BrowserTab:
-        """Opens web URL in target browser."""
+    async def open_url(
+        self,
+        url: str,
+        browser: str = "chrome",
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> BrowserTab:
+        """Opens web URL in target browser after ServerApprovalManager verification."""
+        self.security_engine.enforce_security_check(
+            action_name="open_url",
+            approval_token=approval_token,
+            arguments={"url": url, "browser": browser},
+            user_id=user_id,
+            require_approval=True,
+        )
         tab = await self.browser_controller.open_url(url, browser)
         self.metrics_tracker.record_action_executed(verified=True)
         return tab
 
-    async def fill_form(self, form_data: Dict[str, Any]) -> AutomationResult:
-        """Auto-fills web or desktop form fields."""
+    async def fill_form(
+        self,
+        form_data: Dict[str, Any],
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> AutomationResult:
+        """Auto-fills web or desktop form fields after ServerApprovalManager verification."""
+        self.security_engine.enforce_security_check(
+            action_name="fill_form",
+            approval_token=approval_token,
+            arguments={"form_data": form_data},
+            user_id=user_id,
+            require_approval=True,
+        )
         res = self.form_filler.fill_form(form_data)
         ver = self.verification_engine.verify_action_outcome(res.action_id, "Filled Form")
         self.metrics_tracker.record_action_executed(verified=ver.verified)
@@ -228,39 +303,73 @@ class UniversalDesktopAutomationEngine(IUniversalDesktopAutomationEngine):
         return res
 
     async def run_terminal_command(self, command: str, shell: str = "powershell") -> Dict[str, Any]:
-        """Runs command in specified terminal."""
-        res = await self.terminal_controller.execute_command(command, shell)
-        self.metrics_tracker.record_action_executed(verified=True)
-        return res
+        """Disabled legacy terminal bypass under Phase 0.2 security policy."""
+        raise PermissionError(
+            "Security Policy: Legacy UniversalDesktopAutomationEngine.run_terminal_command is disabled. "
+            "Use UnifiedToolRegistry / CodeExecutor with ServerApprovalManager."
+        )
 
     async def automate_office(self, file_path: str, action: str, **kwargs: Any) -> OfficeDocument:
-        """Automates Excel report generation, Word doc, PowerPoint, or PDF."""
+        """Automates office document operations after ServerApprovalManager verification."""
+        self.security_engine.enforce_security_check(
+            action_name="automate_office",
+            approval_token=kwargs.get("approval_token"),
+            arguments={"file_path": file_path, "action": action},
+            user_id=kwargs.get("user_id"),
+            require_approval=True,
+        )
         doc = await self.office_controller.process_document(file_path, action, **kwargs)
         self.metrics_tracker.record_action_executed(verified=True)
         return doc
 
     async def file_operation(self, op_type: str, source_path: str, **kwargs: Any) -> FileOperation:
-        """Performs file CRUD, move, copy, compress, or encrypt operation."""
+        """Performs file operation with strict ServerApprovalManager gating for mutating actions."""
         dest = kwargs.get("destination_path")
-        if op_type in ["delete", "format_disk"] and self.config.approval_required_for_destructive:
-            self.security_engine.enforce_security_check("file_delete", kwargs.get("is_approved", False))
+        op_clean = (op_type or "").lower().strip()
+        if op_clean not in ("read", "inspect", "stat"):
+            action_map = {
+                "delete": "file_delete",
+                "format_disk": "file_delete",
+                "move": "file_move",
+                "copy": "file_copy",
+                "duplicate": "file_duplicate",
+            }
+            self.security_engine.enforce_security_check(
+                action_name=action_map.get(op_clean, "file_write"),
+                approval_token=kwargs.get("approval_token"),
+                arguments={"op_type": op_type, "source_path": source_path, "destination_path": dest},
+                user_id=kwargs.get("user_id"),
+                require_approval=True,
+            )
 
         fop = self.file_manager.perform_file_operation(op_type, source_path, dest)
         self.metrics_tracker.record_action_executed(verified=True)
         return fop
 
     async def configure_setting(self, setting_name: str, value: Any) -> Dict[str, Any]:
-        """Configures Windows OS setting or service."""
-        res = self.windows_controller.configure_setting(setting_name, value)
-        self.metrics_tracker.record_action_executed(verified=True)
-        return res
+        """Disabled unapproved legacy OS setting modification under Phase 0.2 security policy."""
+        raise PermissionError(
+            "Security Policy: Legacy UniversalDesktopAutomationEngine.configure_setting is disabled."
+        )
 
     # ------------------------------------------------------------------
     # Production Hardening Facade Methods
     # ------------------------------------------------------------------
 
-    async def execute_goal_plan(self, goal_prompt: str) -> List[GoalPlanStep]:
-        """Compiles and executes high-level natural language goal plan."""
+    async def execute_goal_plan(
+        self,
+        goal_prompt: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> List[GoalPlanStep]:
+        """Compiles and executes high-level natural language goal plan with server approval."""
+        self.security_engine.enforce_security_check(
+            action_name="execute_goal_plan",
+            approval_token=approval_token,
+            arguments={"goal_prompt": goal_prompt},
+            user_id=user_id,
+            require_approval=True,
+        )
         plan_steps = self.ai_planning_integration.compile_goal_plan(goal_prompt)
         for step in plan_steps:
             self.metrics_tracker.record_action_executed(verified=True)
@@ -280,8 +389,21 @@ class UniversalDesktopAutomationEngine(IUniversalDesktopAutomationEngine):
             return self.smart_waiting_engine.wait_until_download_finished(target, timeout_sec=timeout_sec)
         return self.smart_waiting_engine.wait_until_condition(lambda: True, condition_name=condition_type, timeout_sec=timeout_sec)
 
-    async def run_browser_playwright(self, url: str, headless: bool = False) -> BrowserTab:
-        """Runs Playwright browser automation task."""
+    async def run_browser_playwright(
+        self,
+        url: str,
+        headless: bool = False,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> BrowserTab:
+        """Runs Playwright browser automation task after ServerApprovalManager verification."""
+        self.security_engine.enforce_security_check(
+            action_name="run_browser_playwright",
+            approval_token=approval_token,
+            arguments={"url": url, "headless": headless},
+            user_id=user_id,
+            require_approval=True,
+        )
         await self.playwright_browser_engine.launch_browser_session(headless=headless)
         tab = await self.playwright_browser_engine.navigate_page(url)
         self.metrics_tracker.record_action_executed(verified=True)

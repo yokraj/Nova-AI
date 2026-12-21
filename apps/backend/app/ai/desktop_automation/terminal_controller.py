@@ -13,11 +13,8 @@ class TerminalController(ITerminalController):
         self._session = TerminalSession(shell_type="powershell")
 
     async def execute_command(self, command: str, shell: str = "powershell") -> Dict[str, Any]:
-        """Executes command in specified terminal shell."""
-        self._session.shell_type = shell
-        return {
-            "shell": shell,
-            "command": command,
-            "stdout": f"[{shell.upper()}] Executed '{command}' successfully.",
-            "exit_code": 0,
-        }
+        """Disabled legacy shell execution path under Phase 0.2 security policy."""
+        raise PermissionError(
+            "Security Policy: Legacy desktop_automation TerminalController is disabled. "
+            "Route approved commands through CodeExecutor and UnifiedToolRegistry."
+        )

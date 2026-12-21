@@ -59,7 +59,6 @@ export class ComputerOrchestrator {
       target,
       coordinates: finalX !== undefined && finalY !== undefined ? { x: finalX, y: finalY } : undefined,
       riskLevel: 'LOW',
-      isApproved: true,
       timestamp: new Date().toISOString(),
     });
 
@@ -91,7 +90,6 @@ export class ComputerOrchestrator {
       textPayload,
       keyCombination,
       riskLevel: 'LOW',
-      isApproved: true,
       timestamp: new Date().toISOString(),
     });
 

@@ -29,9 +29,8 @@ export class WindowsKeyboardAdapter {
       parameters: { textPayload, keyName, keyCombination: combination },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: 'LOW',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });
@@ -58,9 +57,8 @@ export class WindowsKeyboardAdapter {
       target: { rawTarget: 'clipboard' },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: 'SAFE',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });

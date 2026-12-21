@@ -33,30 +33,64 @@ export class NativeBridgeClient {
   }
 
   async executeNative(request: NativeBridgeRequest): Promise<NativeBridgeResponse> {
+    const token = (request.authorization?.sessionToken || '').trim();
+    if (!token) {
+      return {
+        requestId: request.requestId,
+        status: 'DENIED',
+        verification: 'VERIFICATION_FAILED',
+        message: 'Native Bridge session token missing: unauthenticated client execution is denied.',
+        durationSeconds: 0,
+        errorReason: 'MISSING_BRIDGE_SESSION',
+        timestamp: new Date().toISOString(),
+      };
+    }
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000);
 
     try {
+      const sanitizedAuth = { ...request.authorization };
+      delete (sanitizedAuth as any).sessionToken;
+      const sanitizedPayload = { ...request, authorization: sanitizedAuth };
+
       const response = await fetch(this.bridgeUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${request.authorization.sessionToken}`,
+          Authorization: `Bearer ${token}`,
+          'X-Nova-Bridge-Token': token,
         },
-        body: JSON.stringify(request),
+        body: JSON.stringify(sanitizedPayload),
         signal: controller.signal,
       });
 
       clearTimeout(timeoutId);
 
       if (!response.ok) {
+        let errReason = 'HTTP_ERROR';
+        let status: 'DENIED' | 'FAILED' = 'FAILED';
+        let message = `Native bridge HTTP error: ${response.statusText}`;
+        try {
+          const parsed = await response.json();
+          if (parsed?.message) message = parsed.message;
+          if (parsed?.errorReason) errReason = parsed.errorReason;
+        } catch {
+          // Ignore non-JSON error body
+        }
+        if (response.status === 401 || response.status === 403) {
+          status = 'DENIED';
+          if (errReason === 'HTTP_ERROR') {
+            errReason = response.status === 401 ? 'UNAUTHORIZED_BRIDGE_SESSION' : 'DENIED';
+          }
+        }
         return {
           requestId: request.requestId,
-          status: 'FAILED',
+          status,
           verification: 'VERIFICATION_FAILED',
-          message: `Native bridge HTTP error: ${response.statusText}`,
+          message,
           durationSeconds: 0.1,
-          errorReason: 'HTTP_ERROR',
+          errorReason: errReason,
           timestamp: new Date().toISOString(),
         };
       }
@@ -79,22 +113,7 @@ export class NativeBridgeClient {
   }
 
   async checkConnection(): Promise<boolean> {
-    try {
-      const health = await this.healthCheck();
-      if (health.healthy) return true;
-
-      const res = await this.executeNative({
-        requestId: `ping-${Date.now()}`,
-        capability: 'SYSTEM_CONTROL',
-        action: 'GET_SYSTEM_INFO',
-        target: { rawTarget: 'primary' },
-        parameters: {},
-        authorization: { userId: 'health', riskLevel: 'LOW', isApproved: true, sessionToken: 'local-dev-token' },
-        timestamp: new Date().toISOString(),
-      });
-      return res.status === 'COMPLETED' || res.status !== 'FAILED';
-    } catch {
-      return false;
-    }
+    const health = await this.healthCheck();
+    return health.healthy;
   }
 }

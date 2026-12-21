@@ -20,9 +20,16 @@ class SecurityEngine:
         "password_change",
         "file_delete",
         "file_move",
+        "file_copy",
+        "file_duplicate",
+        "file_write",
         "file_operation_delete",
         "file_operation_move",
+        "file_operation_copy",
+        "file_operation_duplicate",
         "open_application",
+        "launch_app",
+        "activate_window",
         "close_application",
         "close_window",
         "keyboard_type",
@@ -30,6 +37,16 @@ class SecurityEngine:
         "keyboard_press_delete",
         "keyboard_combination",
         "mouse_click",
+        "open_url",
+        "fill_form",
+        "automate_office",
+        "run_browser_playwright",
+        "execute_goal_plan",
+        "desktop_action",
+        "browser_action",
+        "control_browser",
+        "automation_execute",
+        "capture_screenshot",
         "system_control_clipboard_get",
         "system_control_clipboard_set",
         "create_file_overwrite",
@@ -62,13 +79,14 @@ class SecurityEngine:
         approval_token: Optional[str] = None,
         arguments: Optional[Dict[str, Any]] = None,
         user_id: Optional[str] = None,
+        require_approval: bool = False,
     ) -> None:
         """Enforces server-managed approval validation for sensitive operations."""
-        if self.check_approval_required(action_name):
-            if not approval_token:
+        if require_approval or self.check_approval_required(action_name):
+            if not isinstance(approval_token, str) or not approval_token.strip():
                 raise ApprovalRequiredError(
                     f"Action '{action_name}' requires explicit human approval before execution. "
-                    f"No approval token was provided."
+                    f"No valid string approval token was provided."
                 )
             valid, msg = approval_manager.validate_and_consume_approval(
                 approval_token=approval_token,

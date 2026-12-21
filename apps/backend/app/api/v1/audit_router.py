@@ -9,8 +9,11 @@ from sqlalchemy import select, desc
 
 from app.database.session import get_db
 from app.database.models.audit_model import AuditEventModel
+from app.identity.infrastructure.rbac import PermissionChecker
 
 router = APIRouter(prefix="/audit", tags=["audit"])
+require_platform_read = Depends(PermissionChecker("platform:read"))
+require_platform_write = Depends(PermissionChecker("platform:write"))
 
 
 class AuditEventCreateSchema(BaseModel):
@@ -37,7 +40,7 @@ def format_audit_event(event: AuditEventModel) -> dict:
     }
 
 
-@router.post("/events", response_model=dict, status_code=status.HTTP_201_CREATED)
+@router.post("/events", response_model=dict, status_code=status.HTTP_201_CREATED, dependencies=[require_platform_write])
 async def create_audit_event(
     payload: AuditEventCreateSchema,
     db: AsyncSession = Depends(get_db)
@@ -57,7 +60,7 @@ async def create_audit_event(
     return format_audit_event(event)
 
 
-@router.get("/events", response_model=List[dict])
+@router.get("/events", response_model=List[dict], dependencies=[require_platform_read])
 async def list_audit_events(
     event_type: Optional[str] = Query(None, alias="type"),
     risk_level: Optional[str] = Query(None, alias="risk"),

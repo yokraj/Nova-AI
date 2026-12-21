@@ -53,9 +53,8 @@ export class WindowsApplicationAdapter implements CapabilityAdapter {
       },
       authorization: {
         userId: request.requestedBy || 'user',
-        sessionToken: 'session-local-token',
+        sessionToken: '',
         riskLevel: request.riskLevel || 'LOW',
-        isApproved: true,
       },
       timestamp: startedAt,
     };

@@ -92,7 +92,7 @@ export interface ComputerRequest {
   coordinates?: { x: number; y: number };
   windowTitle?: string;
   riskLevel: 'SAFE' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
-  isApproved: boolean;
+  approvalToken?: string;
   timestamp: string;
 }
 

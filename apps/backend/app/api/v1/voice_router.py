@@ -7,20 +7,23 @@ powered by faster-whisper and dedicated Nova Indian Professional voice managemen
 
 from typing import Optional, List, Dict, Any, Tuple
 import os
+import sys
 import tempfile
 import asyncio
 import subprocess
 import json
 import structlog
-from fastapi import APIRouter, File, UploadFile, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, File, UploadFile, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from app.ai.voice.stt_engine import LocalSTTEngine
 from app.ai.voice.conversational.wake_word import ConversationalWakeWordEngine
+from app.identity.infrastructure.rbac import PermissionChecker
 
 logger = structlog.get_logger("voice_router")
 
 router = APIRouter(prefix="/voice", tags=["Voice"])
+require_voice_chat = Depends(PermissionChecker("inference:chat"))
 
 # Global singleton model holders
 _whisper_model = None
@@ -181,7 +184,7 @@ class PreviewSpeechRequest(BaseModel):
 # API Endpoints
 # --------------------------------------------------------------------------
 
-@router.post("/transcribe", response_model=TranscribeResponse)
+@router.post("/transcribe", response_model=TranscribeResponse, dependencies=[require_voice_chat])
 async def transcribe_audio(
     file: UploadFile = File(...),
     model: str = Query("tiny", description="Whisper model name: tiny (multilingual) or tiny.en"),
@@ -217,7 +220,7 @@ async def transcribe_audio(
         raise HTTPException(status_code=500, detail=f"Transcription failed: {str(exc)}")
 
 
-@router.post("/wake-word/detect", response_model=WakeWordDetectResponse)
+@router.post("/wake-word/detect", response_model=WakeWordDetectResponse, dependencies=[require_voice_chat])
 async def detect_wake_word_audio(
     file: UploadFile = File(...),
     wake_phrase: Optional[str] = Query("hey nova", description="Configured wake phrase to match"),
@@ -262,7 +265,7 @@ async def detect_wake_word_audio(
         return WakeWordDetectResponse(detected=False)
 
 
-@router.post("/wake-word/check-text", response_model=WakeWordDetectResponse)
+@router.post("/wake-word/check-text", response_model=WakeWordDetectResponse, dependencies=[require_voice_chat])
 async def check_wake_word_text(request: CheckTextWakeWordRequest):
     """Fast check whether text begins with or contains wake phrase and strips the prefix."""
     text = request.text.strip()
@@ -339,9 +342,10 @@ async def _get_installed_sapi_voices_cached() -> List[Dict[str, Any]]:
     worker_script = os.path.join(base_dir, "app", "ai", "voice", "text_to_speech", "isolated_tts_worker.py")
 
     def _query():
-        if os.path.exists(venv_python) and os.path.exists(worker_script):
+        runner = venv_python if os.path.exists(venv_python) else sys.executable
+        if runner and os.path.exists(runner) and os.path.exists(worker_script):
             res = subprocess.run(
-                [venv_python, worker_script, "--list-sapi-voices"],
+                [runner, worker_script, "--list-sapi-voices"],
                 capture_output=True,
                 text=True,
                 timeout=12,
@@ -392,10 +396,11 @@ async def _synthesize_audio_payload(
             temp_path = tmp.name
 
         def _run_worker() -> Tuple[bytes, str, str, str]:
-            # 1. Try isolated worker with EdgeTTS / local worker
-            if os.path.exists(venv_python) and os.path.exists(worker_script):
+            # Run isolated TTS worker (.venv-stt or current Python runtime; zero inline PowerShell Add-Type)
+            runner = venv_python if os.path.exists(venv_python) else sys.executable
+            if runner and os.path.exists(runner) and os.path.exists(worker_script):
                 cmd = [
-                    venv_python,
+                    runner,
                     worker_script,
                     "--text", text,
                     "--output", temp_path,
@@ -411,7 +416,7 @@ async def _synthesize_audio_payload(
                 elif prefer_offline:
                     cmd.append("--prefer-offline")
 
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+                proc = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=25)
                 if proc.returncode == 0 and os.path.exists(temp_path) and os.path.getsize(temp_path) > 100:
                     with open(temp_path, "rb") as f:
                         data = f.read()
@@ -431,51 +436,7 @@ async def _synthesize_audio_payload(
                     media_type = "audio/mpeg" if temp_path.endswith(".mp3") else "audio/wav"
                     return data, media_type, voice_used, engine_used
 
-            # 2. Local Windows System.Speech SAPI Fallback (100% offline, Female Voice Priority)
-            escaped = text.replace("'", "''")
-            wav_fallback = os.path.splitext(temp_path)[0] + "_sapi.wav"
-            target_voice_arg = (voice or "").replace("'", "''")
-            ps_script = (
-                "Add-Type -AssemblyName System.Speech; "
-                "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                f"$target = '{target_voice_arg}'; "
-                "$installed = $synth.GetInstalledVoices() | Select-Object -ExpandProperty VoiceInfo; "
-                "if ($target) { "
-                "  $matched = $installed | Where-Object { $_.Name -like \"*$target*\" } | Select-Object -First 1; "
-                "  if ($matched) { $synth.SelectVoice($matched.Name) } "
-                "} else { "
-                "  $female = $installed | Where-Object { $_.Gender -eq [System.Speech.Synthesis.VoiceGender]::Female -or $_.Name -match 'Zira|Heera' } | Select-Object -First 1; "
-                "  if ($female) { $synth.SelectVoice($female.Name) } "
-                "}; "
-                "$synth.Rate = 1; "
-                "$synth.Volume = 100; "
-                f"$synth.SetOutputToWaveFile('{wav_fallback}'); "
-                f"$synth.Speak('{escaped}'); "
-                "$vUsed = if ($synth.Voice) { $synth.Voice.Name } else { 'windows-sapi' }; "
-                "$synth.Dispose(); "
-                "Write-Output \"VOICE_USED:$vUsed\";"
-            )
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if res.returncode == 0 and os.path.exists(wav_fallback) and os.path.getsize(wav_fallback) > 100:
-                with open(wav_fallback, "rb") as f:
-                    data = f.read()
-                try:
-                    os.remove(wav_fallback)
-                except Exception:
-                    pass
-                actual_v = "Microsoft Zira Desktop"
-                for line in res.stdout.splitlines():
-                    if line.strip().startswith("VOICE_USED:"):
-                        actual_v = line.strip().split("VOICE_USED:", 1)[1].strip()
-                        break
-                return data, "audio/wav", actual_v, "windows-sapi"
-
-            raise RuntimeError("Audio synthesis failed across all local providers.")
+            raise RuntimeError("Audio synthesis failed across local TTS providers without PowerShell escalation.")
 
         return await asyncio.to_thread(_run_worker)
     finally:
@@ -486,13 +447,13 @@ async def _synthesize_audio_payload(
                 pass
 
 
-@router.get("/sapi/voices")
+@router.get("/sapi/voices", dependencies=[require_voice_chat])
 async def get_sapi_voices():
     """Returns dynamically detected installed Windows SAPI voices with metadata."""
     return await _get_installed_sapi_voices_cached()
 
 
-@router.get("/tts/voices")
+@router.get("/tts/voices", dependencies=[require_voice_chat])
 async def get_tts_voice_profiles():
     """Returns voice profiles and dynamic installed voices with full cost transparency."""
     installed_sapi = await _get_installed_sapi_voices_cached()
@@ -623,7 +584,7 @@ async def get_tts_voice_profiles():
     }
 
 
-@router.post("/tts/generate")
+@router.post("/tts/generate", dependencies=[require_voice_chat])
 async def generate_speech_audio(request: GenerateSpeechRequest):
     """Synthesizes genuine audible speech and returns real audio stream.
     Supports Offline Female (Windows SAPI) and Neural Female (Edge-TTS).
@@ -674,7 +635,7 @@ async def generate_speech_audio(request: GenerateSpeechRequest):
         raise HTTPException(status_code=500, detail=f"TTS synthesis failed: {str(exc)}")
 
 
-@router.post("/tts/preview")
+@router.post("/tts/preview", dependencies=[require_voice_chat])
 async def preview_speech_audio(request: PreviewSpeechRequest):
     """Generates actual speech preview using the requested provider, voice, and parameters."""
     try:
@@ -707,7 +668,7 @@ async def preview_speech_audio(request: PreviewSpeechRequest):
         raise HTTPException(status_code=500, detail=f"TTS synthesis failed: {str(exc)}")
 
 
-@router.get("/tts/generate")
+@router.get("/tts/generate", dependencies=[require_voice_chat])
 async def generate_speech_audio_get(
     text: str = Query(..., description="Text to synthesize"),
     language: str = Query("en-IN", description="Language code (en-IN, ta-IN, hi-IN)"),
@@ -729,7 +690,7 @@ async def generate_speech_audio_get(
     )
 
 
-@router.post("/tts/synthesize")
+@router.post("/tts/synthesize", dependencies=[require_voice_chat])
 async def synthesize_speech(request: SynthesizeSpeechRequest):
     """Legacy metadata synthesis endpoint for compatibility."""
     if not request.text or not request.text.strip():

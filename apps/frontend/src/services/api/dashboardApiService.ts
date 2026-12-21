@@ -365,15 +365,60 @@ export class DashboardApiService {
     }
   }
 
-  async approveMission(missionId: string, notes?: string): Promise<{ success: boolean; message: string }> {
+  async getMissionApproval(missionId: string): Promise<{ hasPendingApproval: boolean; approvalId?: string; status?: string }> {
     try {
+      const res = await apiClient.get(`/missions/${missionId}/approval`);
+      return res.data || { hasPendingApproval: false };
+    } catch {
+      return { hasPendingApproval: false };
+    }
+  }
+
+  async approveMission(
+    missionId: string,
+    approvalId?: string,
+    reason?: string
+  ): Promise<{ success: boolean; message: string; approvalToken?: string; missionStatus?: string }> {
+    try {
+      let targetApprovalId = approvalId;
+      if (!targetApprovalId) {
+        const pendingInfo = await this.getMissionApproval(missionId);
+        targetApprovalId = pendingInfo?.approvalId;
+        if (!targetApprovalId && pendingInfo?.hasPendingApproval) {
+          const prepRes = await apiClient.post(`/missions/${missionId}/approval/prepare`);
+          targetApprovalId = prepRes.data?.approvalId;
+        }
+      }
+      if (!targetApprovalId) {
+        return {
+          success: false,
+          message: `No server-managed pending approvalId found for mission ${missionId}.`,
+        };
+      }
       const res = await apiClient.post(`/missions/${missionId}/approval`, {
-        approved: true,
-        authorizedBy: notes || 'Operator',
+        decision: 'APPROVE',
+        approvalId: targetApprovalId,
+        reason,
       });
-      return { success: true, message: res.data?.message || `Mission ${missionId} approved.` };
+      const approvalToken = res.data?.approvalToken as string | undefined;
+      let finalStatus = res.data?.missionStatus || 'APPROVED';
+
+      // Resume explicitly through POST /resume with the issued server approvalToken
+      if (approvalToken) {
+        const resumeRes = await apiClient.post(`/missions/${missionId}/resume`, {
+          approvalToken,
+        });
+        finalStatus = resumeRes.data?.status || finalStatus;
+      }
+
+      return {
+        success: true,
+        message: res.data?.message || `Mission ${missionId} approved and resumed (${finalStatus}).`,
+        approvalToken,
+        missionStatus: finalStatus,
+      };
     } catch (err: any) {
-      return { success: false, message: err?.response?.data?.message || `Failed to approve mission: ${err.message}` };
+      return { success: false, message: err?.response?.data?.detail || err?.response?.data?.message || `Failed to approve mission: ${err.message}` };
     }
   }
 

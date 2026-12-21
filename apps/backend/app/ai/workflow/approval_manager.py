@@ -22,15 +22,17 @@ class ApprovalManager(IApprovalManager):
         self.requests[request.approval_id] = request
 
     def resolve_approval(self, approval_id: str, result: ApprovalResult) -> None:
-        """Saves reviewer feedback and releases workflow pauses."""
+        """Disabled independent boolean approval resolution; sensitive workflows must use ServerApprovalManager."""
         if approval_id not in self.requests:
             logger.error("Approval request ID not registered", approval_id=approval_id)
             return
-
+        if result.approved:
+            raise PermissionError(
+                "Security Policy: Legacy workflow ApprovalManager boolean approval is disabled; use ServerApprovalManager."
+            )
         self.results[approval_id] = result
-        self.requests[approval_id].status = "approved" if result.approved else "rejected"
-        logger.info("Human approval gate resolved", 
-                    approval_id=approval_id, approved=result.approved, comments=result.comments)
+        self.requests[approval_id].status = "rejected"
+        logger.info("Human approval gate rejected", approval_id=approval_id, approved=False, comments=result.comments)
 
     def get_status(self, approval_id: str) -> str:
         """Returns current gating status of target approval ID."""

@@ -30,9 +30,8 @@ export class WindowsMouseAdapter {
       parameters: { scrollDelta },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: action === 'CLICK' || action === 'SCROLL' || action === 'MOVE_MOUSE' ? 'SAFE' : 'LOW',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });

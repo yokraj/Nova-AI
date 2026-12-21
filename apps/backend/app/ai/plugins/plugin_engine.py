@@ -119,12 +119,16 @@ class PluginEngine(IPluginEngine):
         """Execute a capability safely."""
         agent_id = kwargs.get("agent_id", "system")
         mission_id = kwargs.get("mission_id")
+        approval_token = kwargs.get("approval_token")
+        user_id = kwargs.get("user_id")
         result = await self.execution.execute_capability(
             plugin_id=plugin_id,
             capability_name=capability,
             parameters=parameters,
             agent_id=agent_id,
             mission_id=mission_id,
+            approval_token=approval_token,
+            user_id=user_id,
         )
         self.metrics.record_execution(result.success, result.execution_time_seconds)
         return result

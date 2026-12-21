@@ -39,7 +39,7 @@ export async function runRealWindowsSmokeTests(): Promise<{ passed: boolean; res
       capability: 'FILE_SYSTEM',
       action: 'CREATE_DIRECTORY',
       target: { rawTarget: sandboxDir, resolvedPath: sandboxDir },
-      authorization: { userId: 'smoke-user', sessionToken: 'token', riskLevel: 'LOW', isApproved: true },
+      authorization: { userId: 'smoke-user', sessionToken: server.getSessionSecret(), riskLevel: 'LOW' },
       timestamp: new Date().toISOString(),
     };
 
@@ -55,7 +55,7 @@ export async function runRealWindowsSmokeTests(): Promise<{ passed: boolean; res
       action: 'WRITE_TEXT_FILE',
       target: { rawTarget: testFilePath, resolvedPath: testFilePath },
       parameters: { contentPayload: 'Hello Nova AI Real Windows Execution Bridge!' },
-      authorization: { userId: 'smoke-user', sessionToken: 'token', riskLevel: 'LOW', isApproved: true },
+      authorization: { userId: 'smoke-user', sessionToken: server.getSessionSecret(), riskLevel: 'LOW' },
       timestamp: new Date().toISOString(),
     };
 
@@ -69,7 +69,7 @@ export async function runRealWindowsSmokeTests(): Promise<{ passed: boolean; res
       capability: 'FILE_SYSTEM',
       action: 'READ_TEXT_FILE',
       target: { rawTarget: testFilePath, resolvedPath: testFilePath },
-      authorization: { userId: 'smoke-user', sessionToken: 'token', riskLevel: 'SAFE', isApproved: true },
+      authorization: { userId: 'smoke-user', sessionToken: server.getSessionSecret(), riskLevel: 'SAFE' },
       timestamp: new Date().toISOString(),
     };
 
@@ -85,7 +85,7 @@ export async function runRealWindowsSmokeTests(): Promise<{ passed: boolean; res
       action: 'RENAME_FILE',
       target: { rawTarget: testFilePath, resolvedPath: testFilePath },
       parameters: { destinationPath: renamedFilePath },
-      authorization: { userId: 'smoke-user', sessionToken: 'token', riskLevel: 'LOW', isApproved: true },
+      authorization: { userId: 'smoke-user', sessionToken: server.getSessionSecret(), riskLevel: 'LOW' },
       timestamp: new Date().toISOString(),
     };
 
@@ -100,7 +100,7 @@ export async function runRealWindowsSmokeTests(): Promise<{ passed: boolean; res
       capability: 'FILE_SYSTEM',
       action: 'DELETE_FILE',
       target: { rawTarget: renamedFilePath, resolvedPath: renamedFilePath },
-      authorization: { userId: 'smoke-user', sessionToken: 'token', riskLevel: 'HIGH', isApproved: true },
+      authorization: { userId: 'smoke-user', sessionToken: server.getSessionSecret(), riskLevel: 'HIGH' },
       timestamp: new Date().toISOString(),
     };
 
@@ -114,7 +114,7 @@ export async function runRealWindowsSmokeTests(): Promise<{ passed: boolean; res
       capability: 'APPLICATION_CONTROL',
       action: 'VERIFY_APPLICATION_RUNNING',
       target: { rawTarget: 'VS Code', applicationAlias: 'VS Code' },
-      authorization: { userId: 'smoke-user', sessionToken: 'token', riskLevel: 'SAFE', isApproved: true },
+      authorization: { userId: 'smoke-user', sessionToken: server.getSessionSecret(), riskLevel: 'SAFE' },
       timestamp: new Date().toISOString(),
     };
 

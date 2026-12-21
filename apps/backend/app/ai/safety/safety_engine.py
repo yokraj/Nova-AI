@@ -56,8 +56,8 @@ class SafetyEngine:
         """Runs pre-flight validation on raw action calls."""
         return self.validator.validate_action(action, parameters)
 
-    async def check_action(self, mission_id: str, action: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
-        """Runs pre-flight validation and risk classification checks."""
+    async def check_action(self, mission_id: str, action: str, parameters: Dict[str, Any], user_id: Optional[str] = None) -> Dict[str, Any]:
+        """Runs pre-flight validation and routes sensitive actions to authoritative ServerApprovalManager."""
         # 1. Block command expansions
         if not self.validate_action(action, parameters):
             self.metrics.record_violation()
@@ -65,88 +65,43 @@ class SafetyEngine:
 
         # 2. Risk classification
         assessment = self.classify_risk(action, parameters)
-        
-        # 3. Policy checks
+
+        # 3. Always gate sensitive/high-risk actions via ServerApprovalManager (no cached consent bypass)
         requires = self.policy.requires_approval(assessment)
         if requires:
-            # Check consent
-            if self.consent.has_consent(action):
-                return {"status": "approved", "risk_level": assessment.risk_level.value, "gated": False}
-                
-            # Create approval gate
-            prompt = self.confirmation.format_prompt(action, parameters, assessment.risk_level)
-            app_id = self.manager.create_request(
-                mission_id=mission_id,
-                action=action,
-                risk_level=assessment.risk_level,
-                reason=assessment.reason,
-                voice_prompt=prompt
+            from app.security.approval_manager import approval_manager
+            safe_params = dict(parameters or {})
+            safe_params.pop("is_approved", None)
+            safe_params.pop("approved", None)
+            pending = approval_manager.create_pending_approval(
+                tool_name=action,
+                arguments=safe_params,
+                action_description=f"{assessment.reason} (mission: {mission_id})",
+                user_id=user_id,
             )
-            await self.notification.notify_approval_required(app_id, prompt)
-            return {"status": "gated", "approval_id": app_id, "risk_level": assessment.risk_level.value, "voice_prompt": prompt}
+            prompt = self.confirmation.format_prompt(action, safe_params, assessment.risk_level)
+            await self.notification.notify_approval_required(pending.approval_id, prompt)
+            return {
+                "status": "gated",
+                "approval_id": pending.approval_id,
+                "risk_level": assessment.risk_level.value,
+                "voice_prompt": prompt,
+                "gated": True,
+            }
 
         return {"status": "approved", "risk_level": assessment.risk_level.value, "gated": False}
 
-    async def approve(self, approval_id: str) -> bool:
-        """Resolves request status as approved and writes audit records."""
-        start_time = time.time()
-        req = self.queue.get_pending(approval_id)
-        if not req:
-            return False
+    async def approve(self, approval_id: str, user_id: Optional[str] = None, is_admin: bool = False) -> bool:
+        """Resolves request via ServerApprovalManager with strict fail-closed identity check."""
+        from app.security.approval_manager import approval_manager
+        ok, _ = approval_manager.approve(approval_id, user_id=user_id, is_admin=is_admin)
+        return ok
 
-        res = self.manager.approve(approval_id)
-        if res:
-            duration = (time.time() - start_time) * 1000.0
-            self.metrics.record_response_time(duration)
-            self.metrics.record_outcome(True)
-
-            record = AuditRecord(
-                record_id=f"rec_{approval_id}",
-                mission_id=req.mission_id,
-                action=req.action,
-                risk_level=req.risk_level,
-                approved=True,
-                reason="Explicit human approval granted",
-                execution_outcome="executed"
-            )
-            self.audit.log_eval(record)
-            await self.event_bridge.publish_audit(record)
-            
-            # Persist summary inside memory
-            summary = f"Human approved action: {req.action} for mission: {req.mission_id} classified as {req.risk_level.value} risk."
-            await self.memory.persist_audit(approval_id, summary)
-
-        return res
-
-    async def reject(self, approval_id: str) -> bool:
-        """Resolves request status as rejected and writes audit records."""
-        start_time = time.time()
-        req = self.queue.get_pending(approval_id)
-        if not req:
-            return False
-
-        res = self.manager.reject(approval_id)
-        if res:
-            duration = (time.time() - start_time) * 1000.0
-            self.metrics.record_response_time(duration)
-            self.metrics.record_outcome(False)
-
-            record = AuditRecord(
-                record_id=f"rec_{approval_id}",
-                mission_id=req.mission_id,
-                action=req.action,
-                risk_level=req.risk_level,
-                approved=False,
-                reason="Explicit human approval rejected",
-                execution_outcome="blocked"
-            )
-            self.audit.log_eval(record)
-            await self.event_bridge.publish_audit(record)
-
-            summary = f"Human rejected action: {req.action} for mission: {req.mission_id} classified as {req.risk_level.value} risk."
-            await self.memory.persist_audit(approval_id, summary)
-
-        return res
+    async def reject(self, approval_id: str, user_id: Optional[str] = None, is_admin: bool = False) -> bool:
+        """Rejects request via ServerApprovalManager with strict fail-closed identity check."""
+        from app.security.approval_manager import approval_manager
+        ok, _ = approval_manager.reject(approval_id, user_id=user_id, is_admin=is_admin)
+        return ok
 
     def pending_approvals(self) -> List[ApprovalItem]:
         """Lists pending approvals."""

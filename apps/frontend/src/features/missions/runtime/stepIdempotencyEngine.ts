@@ -33,7 +33,7 @@ export class StepIdempotencyEngine {
             action: 'CHECK_EXISTS',
             target: { rawTarget: pathStr, resolvedPath: pathStr },
             parameters: {},
-            authorization: { userId: 'system', sessionToken: 'dev', riskLevel: 'SAFE', isApproved: true },
+            authorization: { userId: 'system', sessionToken: '', riskLevel: 'SAFE' },
             timestamp: new Date().toISOString(),
           });
           if (res.status === 'COMPLETED' && (res.verification === 'DIRECTORY_EXISTS' || res.verification === 'FILE_EXISTS')) {
@@ -61,7 +61,7 @@ export class StepIdempotencyEngine {
             action: 'CHECK_EXISTS',
             target: { rawTarget: pathStr, resolvedPath: pathStr },
             parameters: {},
-            authorization: { userId: 'system', sessionToken: 'dev', riskLevel: 'SAFE', isApproved: true },
+            authorization: { userId: 'system', sessionToken: '', riskLevel: 'SAFE' },
             timestamp: new Date().toISOString(),
           });
           if (res.status === 'COMPLETED' && (res.verification === 'FILE_EXISTS' || res.verification === 'CONTENT_MATCHES')) {
@@ -91,7 +91,7 @@ export class StepIdempotencyEngine {
             action: 'VERIFY_APPLICATION_RUNNING',
             target: { rawTarget: appName, applicationAlias: appName },
             parameters: {},
-            authorization: { userId: 'system', sessionToken: 'dev', riskLevel: 'SAFE', isApproved: true },
+            authorization: { userId: 'system', sessionToken: '', riskLevel: 'SAFE' },
             timestamp: new Date().toISOString(),
           });
           if (res.status === 'COMPLETED') {

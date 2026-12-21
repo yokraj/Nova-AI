@@ -6,6 +6,8 @@ from app.ai.plugins.sdk.decorators import capability, nova_plugin
 from app.ai.plugins.sdk.plugin import BasePlugin
 from app.ai.plugins.sdk.responses import PluginResult
 from app.ai.plugins.sdk.context import PluginContext
+from app.ai.desktop_automation.security_engine import SecurityEngine
+from app.security.workspace_guard import WorkspaceSecurityGuard
 
 
 @nova_plugin(
@@ -15,7 +17,11 @@ from app.ai.plugins.sdk.context import PluginContext
     permissions=[PermissionType.BROWSER, PermissionType.NETWORK],
 )
 class BrowserPlugin(BasePlugin):
-    """Reference implementation of Browser Plugin bound to Native BrowserController."""
+    """Browser Plugin enforcing ServerApprovalManager at capability boundaries."""
+
+    def __init__(self) -> None:
+        self._security = SecurityEngine()
+        self._guard = WorkspaceSecurityGuard()
 
     @capability(
         name="open_url",
@@ -27,7 +33,11 @@ class BrowserPlugin(BasePlugin):
         from app.ai.automation.browser_controller import BrowserController
         url = context.parameters.get("url", "https://nova.ai")
         ctrl = BrowserController()
-        await ctrl.navigate_url(url)
+        await ctrl.navigate_url(
+            url,
+            approval_token=context.approval_token,
+            user_id=context.user_id,
+        )
         return PluginResult.ok(data={"status": "opened", "url": url})
 
     @capability(
@@ -40,7 +50,11 @@ class BrowserPlugin(BasePlugin):
         from app.ai.automation.browser_controller import BrowserController
         selector = context.parameters.get("selector", "button")
         ctrl = BrowserController()
-        await ctrl.click_element(selector)
+        await ctrl.click_element(
+            selector,
+            approval_token=context.approval_token,
+            user_id=context.user_id,
+        )
         return PluginResult.ok(data={"status": "clicked", "selector": selector})
 
     @capability(
@@ -53,7 +67,12 @@ class BrowserPlugin(BasePlugin):
         from app.ai.automation.browser_controller import BrowserController
         fields = context.parameters.get("fields", {})
         ctrl = BrowserController()
-        await ctrl.fill_form("form", fields)
+        await ctrl.fill_form(
+            "form",
+            fields,
+            approval_token=context.approval_token,
+            user_id=context.user_id,
+        )
         return PluginResult.ok(data={"status": "filled", "field_count": len(fields)})
 
     @capability(
@@ -64,7 +83,12 @@ class BrowserPlugin(BasePlugin):
     )
     async def take_screenshot(self, context: PluginContext) -> PluginResult:
         from app.ai.automation.browser_controller import BrowserController
-        filename = context.parameters.get("filename", "screenshot.png")
+        filename = context.parameters.get("filename", "screenshots/browser_screenshot.png")
+        resolved = self._guard.resolve_workspace_path(filename)
         ctrl = BrowserController()
-        out_path = await ctrl.take_screenshot(filename)
+        out_path = await ctrl.take_screenshot(
+            str(resolved),
+            approval_token=context.approval_token,
+            user_id=context.user_id,
+        )
         return PluginResult.ok(data={"status": "captured", "file": out_path})

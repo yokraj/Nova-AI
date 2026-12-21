@@ -34,10 +34,6 @@ export class WindowsApplicationDiscovery {
     'text editor': { canonicalName: 'Notepad', defaultProcesses: ['Notepad.exe', 'notepad.exe'] },
     'calculator': { canonicalName: 'Calculator', defaultProcesses: ['CalculatorApp.exe', 'calc.exe', 'Calculator.exe'] },
     'calc': { canonicalName: 'Calculator', defaultProcesses: ['CalculatorApp.exe', 'calc.exe', 'Calculator.exe'] },
-    'terminal': { canonicalName: 'Windows Terminal', defaultProcesses: ['WindowsTerminal.exe', 'cmd.exe', 'powershell.exe'] },
-    'windows terminal': { canonicalName: 'Windows Terminal', defaultProcesses: ['WindowsTerminal.exe'] },
-    'cmd': { canonicalName: 'Command Prompt', defaultProcesses: ['cmd.exe'] },
-    'powershell': { canonicalName: 'PowerShell', defaultProcesses: ['powershell.exe'] },
     'paint': { canonicalName: 'Paint', defaultProcesses: ['mspaint.exe'] },
     'mspaint': { canonicalName: 'Paint', defaultProcesses: ['mspaint.exe'] },
     'discord': { canonicalName: 'Discord', defaultProcesses: ['Discord.exe'] },
@@ -98,11 +94,9 @@ export class WindowsApplicationDiscovery {
 
   private runPowerShell(script: string, timeoutMs = 6000): Promise<string> {
     return new Promise((resolve) => {
-      const buffer = Buffer.from(script, 'utf16le');
-      const encodedScript = buffer.toString('base64');
       execFile(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedScript],
+        ['-NoProfile', '-NonInteractive', '-Command', script],
         { timeout: timeoutMs },
         (error, stdout) => {
           resolve(stdout ? stdout.trim() : '');

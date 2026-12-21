@@ -77,8 +77,13 @@ class LocalAutomationEngine:
         self.metrics_tracker = AutomationMetricsTracker()
         self.cache = AutomationCache()
 
-    async def execute(self, request: AutomationRequest) -> AutomationResponse:
-        """Executes action steps sequence, validating parameters and initiating rollback on failures."""
+    async def execute(
+        self,
+        request: AutomationRequest,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> AutomationResponse:
+        """Executes action steps sequence with server-managed approval enforcement on live runs."""
         self.metrics_tracker.reset()
         self.metrics_tracker.start_stage("total")
 
@@ -99,6 +104,17 @@ class LocalAutomationEngine:
 
         # Dry run parameters validation
         is_dry_run = request.dry_run if request.dry_run is not None else self.config.safety.dry_run
+
+        if not is_dry_run:
+            from app.ai.desktop_automation.security_engine import SecurityEngine
+            sec_engine = SecurityEngine()
+            sec_engine.enforce_security_check(
+                action_name="automation_execute",
+                approval_token=approval_token or getattr(request, "approval_token", None),
+                arguments={"request_id": request.request_id, "step_count": len(request.sequence.steps)},
+                user_id=user_id,
+                require_approval=True,
+            )
 
         for step in request.sequence.steps:
             # 1. Action permissions and safety validation
@@ -137,7 +153,8 @@ class LocalAutomationEngine:
                     stdout=f"Simulated execution for domain: {step.domain}"
                 )
             else:
-                res = await self.executor.execute_step(step, exec_ctx)
+                with self.browser.authorized_sequence():
+                    res = await self.executor.execute_step(step, exec_ctx)
                 
             self.metrics_tracker.increment("actions_executed")
             self.metrics_tracker.end_stage("execute")

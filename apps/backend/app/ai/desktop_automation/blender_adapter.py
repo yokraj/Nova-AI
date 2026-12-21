@@ -604,11 +604,13 @@ class BlenderActionValidator:
             return {"action_type": action_type, "name": name, "light_type": light_type, "location": loc}
 
         elif action_type in ("save_file", "blender_save_file"):
-            filepath = action.target_label or params_source.get("filepath", "scene.blend")
-            if ".." in filepath or ";" in filepath or "|" in filepath:
+            from app.security.workspace_guard import WorkspaceSecurityGuard
+
+            raw_fp = action.target_label or params_source.get("filepath", "scene.blend")
+            if ".." in raw_fp or ";" in raw_fp or "|" in raw_fp or "\0" in raw_fp:
                 raise BlenderActionValidationError("Invalid characters in save filepath.")
-            filepath = filepath.replace("\\", "/")
-            return {"action_type": action_type, "filepath": filepath}
+            resolved = str(WorkspaceSecurityGuard().resolve_workspace_path(raw_fp)).replace("\\", "/")
+            return {"action_type": action_type, "filepath": resolved}
 
         # Scene actions
         elif action_type == "create_scene":
@@ -932,55 +934,99 @@ class BlenderBpyExecutor:
             )
 
         elif action_type in ("save_file", "blender_save_file"):
-            filepath = str(params["filepath"]).replace("\\", "/")
+            from app.security.workspace_guard import WorkspaceSecurityGuard
+
+            resolved_save = str(WorkspaceSecurityGuard().resolve_workspace_path(str(params["filepath"]))).replace("\\", "/")
+            filepath_lit = json.dumps(resolved_save)
             return (
                 "import bpy\n"
                 f"print('NOVA_ACTION_START::{action_type}')\n"
-                f"bpy.ops.wm.save_as_mainfile(filepath='{filepath}')\n"
-                f"print('NOVA_ACTION_SUCCESS::{action_type}::{filepath}')\n"
+                f"bpy.ops.wm.save_as_mainfile(filepath={filepath_lit})\n"
+                f"print('NOVA_ACTION_SUCCESS::{action_type}::' + {filepath_lit})\n"
             )
 
         raise ValueError(f"No BPY template for action '{action_type}'")
 
-    async def execute_bpy(self, params: Dict[str, Any], is_blender_running: bool = False, blend_filepath: Optional[str] = None, timeout: float = 30.0) -> AutomationResult:
-        """Executes constructed BPY script via local Blender environment or returns failure if unavailable."""
-        action_type = params.get("action_type", "unknown")
-        script_code = self.build_bpy_script(params)
+    async def execute_bpy(
+        self,
+        params: Dict[str, Any],
+        is_blender_running: bool = False,
+        blend_filepath: Optional[str] = None,
+        timeout: float = 30.0,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> AutomationResult:
+        """Executes constructed BPY script via validated Blender binary with ServerApprovalManager gating."""
+        from app.security.workspace_guard import WorkspaceSecurityGuard
+        from app.ai.desktop_automation.security_engine import SecurityEngine
 
-        if blend_filepath and os.path.exists(blend_filepath):
-            clean_path = blend_filepath.replace("\\", "/")
-            script_code += f"\nif bpy.data.filepath:\n    bpy.ops.wm.save_mainfile()\nelse:\n    bpy.ops.wm.save_as_mainfile(filepath='{clean_path}')\n"
+        guard = WorkspaceSecurityGuard()
+        clean_params = dict(params or {})
+        clean_params.pop("is_approved", None)
+        clean_params.pop("approved", None)
+        token = approval_token or clean_params.pop("approval_token", None)
+        effective_user = user_id or clean_params.pop("user_id", None)
+
+        action_type = str(clean_params.get("action_type", "unknown"))
+        if action_type in ("save_file", "blender_save_file") or "filepath" in clean_params:
+            if not clean_params.get("filepath"):
+                raise ValueError("Blender save_file requires a workspace filepath.")
+            clean_params["filepath"] = str(guard.resolve_workspace_path(str(clean_params["filepath"]))).replace("\\", "/")
+
+        verified_blend_path: Optional[str] = None
+        if blend_filepath:
+            verified_blend_path = str(guard.resolve_workspace_path(blend_filepath))
+
+        bound_args = {
+            "action_type": action_type,
+            "blend_filepath": verified_blend_path,
+            "params": clean_params,
+        }
+        SecurityEngine().enforce_security_check(
+            action_name="blender_execute_bpy",
+            approval_token=token,
+            arguments=bound_args,
+            user_id=effective_user,
+            require_approval=True,
+        )
+
+        script_code = self.build_bpy_script(clean_params)
+
+        if verified_blend_path and os.path.exists(verified_blend_path):
+            clean_path_lit = json.dumps(verified_blend_path.replace("\\", "/"))
+            script_code += f"\nif bpy.data.filepath:\n    bpy.ops.wm.save_mainfile()\nelse:\n    bpy.ops.wm.save_as_mainfile(filepath={clean_path_lit})\n"
 
         blender_executable = self.find_blender_executable()
-        if not blender_executable and not is_blender_running:
-            logger.warning("Blender executable not found on host system")
+        if not blender_executable:
+            logger.warning("Verified Blender executable not found in trusted install paths")
             return AutomationResult(
-                action_id=params.get("action_id", "act_blender"),
+                action_id=clean_params.get("action_id", "act_blender"),
                 success=False,
                 output=None,
-                error_message="Blender application or executable is not available on system.",
+                error_message="Verified Blender executable is not available in trusted system locations.",
                 duration_sec=0.0,
             )
 
         start_time = time.time()
+        script_path: Optional[str] = None
         try:
             with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
                 f.write(script_code)
                 script_path = f.name
 
-            cmd = [blender_executable or "blender"]
-            if blend_filepath and os.path.exists(blend_filepath):
-                cmd.append(blend_filepath)
+            cmd = [blender_executable]
+            if verified_blend_path and os.path.exists(verified_blend_path):
+                cmd.append(verified_blend_path)
             cmd.extend(["--background", "--python", script_path])
 
-            timeout_val = float(params.get("timeout", timeout))
+            timeout_val = float(clean_params.get("timeout", timeout))
             proc = subprocess.run(
                 cmd,
+                shell=False,
                 capture_output=True,
                 text=True,
                 timeout=timeout_val,
             )
-            os.remove(script_path)
 
             stdout = proc.stdout or ""
             stderr = proc.stderr or ""
@@ -1030,25 +1076,37 @@ class BlenderBpyExecutor:
                 )
         except Exception as e:
             return AutomationResult(
-                action_id=params.get("action_id", "act_blender"),
+                action_id=clean_params.get("action_id", "act_blender"),
                 success=False,
                 error_message=f"Blender execution error: {str(e)}",
                 duration_sec=time.time() - start_time,
             )
+        finally:
+            if script_path and os.path.exists(script_path):
+                try:
+                    os.remove(script_path)
+                except OSError:
+                    pass
 
     @staticmethod
     def find_blender_executable() -> Optional[str]:
-        """Finds blender.exe on system path or standard Windows install locations."""
+        """Finds blender.exe strictly within trusted Windows installation locations."""
         import shutil
         import glob
 
+        trusted_prefixes = (
+            os.path.normcase(r"C:\Program Files"),
+            os.path.normcase(r"C:\Program Files (x86)"),
+        )
         path_cmd = shutil.which("blender")
         if path_cmd:
-            return path_cmd
+            canon = os.path.normcase(os.path.realpath(path_cmd))
+            if canon.endswith(".exe") and any(canon.startswith(p + os.sep) for p in trusted_prefixes):
+                return os.path.realpath(path_cmd)
 
         found = glob.glob("C:\\Program Files\\Blender Foundation\\*\\blender.exe")
         if found:
-            return found[0]
+            return os.path.realpath(found[0])
 
         for loc in [
             "C:\\Program Files\\Blender Foundation\\Blender 5.2\\blender.exe",

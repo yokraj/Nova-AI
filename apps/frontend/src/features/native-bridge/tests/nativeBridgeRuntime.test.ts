@@ -35,7 +35,7 @@ export async function runNativeBridgeUnitTests(): Promise<{ passed: boolean; res
     capability: 'APPLICATION_CONTROL',
     action: 'OPEN_APPLICATION',
     target: { rawTarget: 'VS Code', applicationAlias: 'VS Code' },
-    authorization: { userId: 'user', sessionToken: 'tok', riskLevel: 'LOW', isApproved: true },
+    authorization: { userId: 'user', sessionToken: 'tok', riskLevel: 'LOW' },
     timestamp: new Date().toISOString(),
   };
 
@@ -48,7 +48,7 @@ export async function runNativeBridgeUnitTests(): Promise<{ passed: boolean; res
     capability: 'APPLICATION_CONTROL',
     action: 'OPEN_APPLICATION',
     target: { rawTarget: 'c:/arbitrary/cmd.exe', applicationAlias: 'arbitrary' },
-    authorization: { userId: 'user', sessionToken: 'tok', riskLevel: 'LOW', isApproved: true },
+    authorization: { userId: 'user', sessionToken: 'tok', riskLevel: 'LOW' },
     timestamp: new Date().toISOString(),
   };
 

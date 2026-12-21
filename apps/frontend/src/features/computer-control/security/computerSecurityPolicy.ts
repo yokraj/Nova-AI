@@ -2,13 +2,13 @@ import { ComputerRequest } from '../types/computerControl';
 
 export class ComputerSecurityPolicy {
   evaluateRequest(request: ComputerRequest): { allowed: boolean; requiresApproval: boolean; reason: string } {
-    // 1. High/Critical Risk Actions Always Require Approval
+    // 1. High/Critical Risk Actions Always Require Server Approval Token
     if (request.riskLevel === 'CRITICAL' || request.riskLevel === 'HIGH') {
-      if (!request.isApproved) {
+      if (!request.approvalToken) {
         return {
           allowed: false,
           requiresApproval: true,
-          reason: `Computer operation "${request.action}" at risk level ${request.riskLevel} requires explicit user approval.`,
+          reason: `Computer operation "${request.action}" at risk level ${request.riskLevel} requires server-issued approval token.`,
         };
       }
     }

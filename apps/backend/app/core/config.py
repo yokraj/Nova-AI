@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     VERSION: str = VERSION
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
-    HOST: str = "0.0.0.0"
+    HOST: str = "127.0.0.1"
     PORT: int = 8000
 
     # PostgreSQL Database Connection Settings

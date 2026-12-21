@@ -10,7 +10,7 @@ export class ScreenProvider {
       capability: 'APPLICATION_CONTROL',
       action: 'VERIFY_APPLICATION_RUNNING',
       target: { rawTarget: 'VS Code', applicationAlias: 'VS Code' },
-      authorization: { userId: 'user', sessionToken: 'token', riskLevel: 'LOW', isApproved: true },
+      authorization: { userId: 'user', sessionToken: '', riskLevel: 'LOW' },
       timestamp: new Date().toISOString(),
     });
 

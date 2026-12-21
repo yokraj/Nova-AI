@@ -127,8 +127,13 @@ export class WakeWordDetector {
       const url = `${this.apiBaseUrl}/voice/wake-word/detect?wake_phrase=${encodeURIComponent(
         this.wakePhrase
       )}`;
+      const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
+      const headers: Record<string, string> = {};
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+
       const response = await fetch(url, {
         method: 'POST',
+        headers,
         body: formData,
       });
 

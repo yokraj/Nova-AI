@@ -63,8 +63,7 @@ export class LocalVisionProvider implements VisionProvider {
       authorization: {
         userId: 'user',
         riskLevel: 'LOW',
-        isApproved: true,
-        sessionToken: 'local-dev-token',
+        sessionToken: '',
       },
       timestamp: new Date().toISOString(),
     };

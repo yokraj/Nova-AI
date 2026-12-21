@@ -63,10 +63,12 @@ class FileManager:
         )
 
         if op in ("read", "inspect"):
-            if not src.exists():
-                raise FileNotFoundError(f"Source file not found: '{src}'")
-            if not src.is_file():
-                raise ValueError(f"Source is not a regular file: '{src}'")
+            sensitive_names = {".env", ".env.local", ".env.production", "bridge_session.json", "secrets.json", "id_rsa"}
+            if src.name.lower() in sensitive_names or src.suffix.lower() in {".pem", ".key", ".pfx", ".p12"}:
+                raise WorkspaceSecurityException(
+                    f"Access Denied: Reading sensitive credential or session file '{src.name}' is restricted."
+                )
+            self.guard.validate_file_access(src)
             bytes_transferred = src.stat().st_size
 
         elif op == "copy":

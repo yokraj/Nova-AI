@@ -1,6 +1,8 @@
 """Browser Controller orchestrating multi-browser engines (Chrome, Edge, Firefox), tabs, navigation, forms, JS, and file transfers."""
 
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+import secrets
+from typing import Any, Dict, Iterator, List, Optional
 import structlog
 
 from app.ai.automation.browser_profiles import BrowserProfiles
@@ -18,12 +20,14 @@ from app.ai.automation.tab_manager import TabManager
 from app.ai.automation.upload_manager import UploadManager
 
 from app.ai.automation.providers.chrome_cdp_provider import ChromeCDPBrowserProvider
+from app.ai.desktop_automation.security_engine import SecurityEngine
+from app.security.workspace_guard import WorkspaceSecurityGuard
 
 logger = structlog.get_logger("browser_controller")
 
 
 class BrowserController(IBrowserController):
-    """High-level browser automation orchestrator supporting Chrome CDP, tabs, navigation, DOM, and forms."""
+    """High-level browser automation orchestrator enforcing ServerApprovalManager at execution boundaries."""
 
     def __init__(self, provider: Any = None) -> None:
         self.provider = provider or ChromeCDPBrowserProvider()
@@ -39,35 +43,115 @@ class BrowserController(IBrowserController):
         self.selectors = SelectorEngine()
         self.cookies = CookieManager()
         self.history = HistoryManager()
+        self._security = SecurityEngine()
+        self._guard = WorkspaceSecurityGuard()
+        self._sequence_authorized = False
 
-    async def open_browser(self, browser_type: str = "chrome") -> bool:
-        """Launch target web browser engine."""
+    @contextmanager
+    def authorized_sequence(self) -> Iterator[None]:
+        """Temporarily allows multi-step execution after outer ServerApprovalManager consumption."""
+        self._sequence_authorized = True
+        try:
+            yield
+        finally:
+            self._sequence_authorized = False
+
+    def _authorize_browser_action(
+        self,
+        action_name: str,
+        arguments: Dict[str, Any],
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> None:
+        if self._sequence_authorized:
+            return
+        self._security.enforce_security_check(
+            action_name=action_name,
+            approval_token=approval_token,
+            arguments=arguments,
+            user_id=user_id,
+            require_approval=True,
+        )
+
+    @contextmanager
+    def _with_provider_session_grant(self) -> Iterator[None]:
+        """Grants the bound ChromeCDPBrowserProvider temporary bootstrap rights after approval check."""
+        grant = getattr(self.provider, "issue_controller_grant", None)
+        revoke = getattr(self.provider, "revoke_controller_grant", None)
+        token = grant() if callable(grant) else None
+        try:
+            yield
+        finally:
+            if callable(revoke) and token is not None:
+                revoke(token)
+
+    async def open_browser(
+        self,
+        browser_type: str = "chrome",
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        """Launch target web browser engine after ServerApprovalManager verification."""
+        self._authorize_browser_action(
+            "open_application",
+            {"app_name": browser_type},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         self.session = BrowserSession(browser_type=browser_type)
         await self.session.start()
         if hasattr(self.provider, "open_url"):
-            await self.provider.open_url("about:blank")
+            with self._with_provider_session_grant():
+                await self.provider.open_url("about:blank")
         logger.info("Opened browser", browser_type=browser_type)
         return True
 
-    async def close_browser(self) -> bool:
-        """Close active web browser engine."""
+    async def close_browser(
+        self,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        """Close active web browser engine after ServerApprovalManager verification."""
+        self._authorize_browser_action(
+            "close_application",
+            {"target": "browser"},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         await self.session.close()
         if hasattr(self.provider, "close"):
             await self.provider.close()
         logger.info("Closed browser")
         return True
 
-    async def open_url(self, url: str) -> None:
+    async def open_url(
+        self,
+        url: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> None:
         """Launches target URL."""
-        await self.navigate_url(url)
+        await self.navigate_url(url, approval_token=approval_token, user_id=user_id)
 
-    async def navigate_url(self, url: str) -> bool:
-        """Navigate active tab to target URL."""
+    async def navigate_url(
+        self,
+        url: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        """Navigate active tab to target URL after ServerApprovalManager verification."""
+        self._authorize_browser_action(
+            "open_url",
+            {"url": url},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         target_url = await self.navigation.navigate(url)
         await self.history.add_history(target_url)
 
         if hasattr(self.provider, "navigate"):
-            await self.provider.navigate(url)
+            with self._with_provider_session_grant():
+                await self.provider.navigate(url)
 
         logger.info("Navigated to URL", url=target_url)
         return True
@@ -75,166 +159,433 @@ class BrowserController(IBrowserController):
     async def observe_page(self) -> Dict[str, Any]:
         """Observes current page state, returning URL, title, body snippet, interactive elements, forms, tabs, and viewport."""
         if hasattr(self.provider, "get_page_info"):
-            return await self.provider.get_page_info()
+            with self._with_provider_session_grant():
+                return await self.provider.get_page_info()
         return {"url": "about:blank", "title": "", "bodyText": "", "interactive": [], "tabs": [], "forms": []}
 
     async def ground_element(self, target_query: str) -> Dict[str, Any]:
         """Adaptive multi-modal element grounding returning candidate selector, confidence, and source."""
         if hasattr(self.provider, "ground_element"):
-            return await self.provider.ground_element(target_query)
+            with self._with_provider_session_grant():
+                return await self.provider.ground_element(target_query)
         return {"selector": target_query, "confidence": 0.5, "source": "fallback", "requires_human": False}
 
-    async def click_element(self, selector: str) -> bool:
-        """Click element matching selector or text."""
+    async def click_element(
+        self,
+        selector: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        """Click element matching selector or text after ServerApprovalManager verification."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "click_element", "selector": selector},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         resolved = self.selectors.resolve_selector(selector)
         logger.info("Clicked browser element", selector=resolved)
 
         if hasattr(self.provider, "click_element"):
-            return await self.provider.click_element(selector)
+            with self._with_provider_session_grant():
+                return await self.provider.click_element(selector)
         return True
 
-    async def click_element_advanced(self, selector: str, click_type: str = "single") -> bool:
-        """Single, double, or right-click interaction."""
+    async def click_element_advanced(
+        self,
+        selector: str,
+        click_type: str = "single",
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        """Single, double, or right-click interaction after ServerApprovalManager verification."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "click_element_advanced", "selector": selector, "click_type": click_type},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "click_element_advanced"):
-            return await self.provider.click_element_advanced(selector, click_type)
-        return await self.click_element(selector)
+            with self._with_provider_session_grant():
+                return await self.provider.click_element_advanced(selector, click_type)
+        with self.authorized_sequence():
+            return await self.click_element(selector)
 
-    async def fill_input(self, selector: str, value: str) -> bool:
-        """Fill input element matching selector with value."""
+    async def fill_input(
+        self,
+        selector: str,
+        value: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        """Fill input element matching selector with value after ServerApprovalManager verification."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "fill_input", "selector": selector, "value": value},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         resolved = self.selectors.resolve_selector(selector)
         logger.info("Filled browser input", selector=resolved, value_length=len(value))
 
         if hasattr(self.provider, "fill_input"):
-            return await self.provider.fill_input(selector, value)
+            with self._with_provider_session_grant():
+                return await self.provider.fill_input(selector, value)
         return True
 
-    async def clear_input(self, selector: str) -> bool:
+    async def clear_input(
+        self,
+        selector: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
         """Clears text inside target input element."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "clear_input", "selector": selector},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "clear_input"):
-            return await self.provider.clear_input(selector)
+            with self._with_provider_session_grant():
+                return await self.provider.clear_input(selector)
         return True
 
-    async def press_key(self, key_name: str) -> bool:
+    async def press_key(
+        self,
+        key_name: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
         """Dispatches key press event."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "press_key", "key_name": key_name},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "press_key"):
-            return await self.provider.press_key(key_name)
+            with self._with_provider_session_grant():
+                return await self.provider.press_key(key_name)
         return True
 
-    async def select_option(self, selector: str, option_val: str) -> bool:
+    async def select_option(
+        self,
+        selector: str,
+        option_val: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
         """Selects dropdown option."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "select_option", "selector": selector, "option_val": option_val},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "select_option"):
-            return await self.provider.select_option(selector, option_val)
+            with self._with_provider_session_grant():
+                return await self.provider.select_option(selector, option_val)
         return True
 
-    async def set_checkbox(self, selector: str, checked: bool = True) -> bool:
+    async def set_checkbox(
+        self,
+        selector: str,
+        checked: bool = True,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
         """Sets checkbox checked state."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "set_checkbox", "selector": selector, "checked": checked},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "set_checkbox"):
-            return await self.provider.set_checkbox(selector, checked)
+            with self._with_provider_session_grant():
+                return await self.provider.set_checkbox(selector, checked)
         return True
 
-    async def scroll_page(self, delta_x: int = 0, delta_y: int = 500) -> bool:
+    async def scroll_page(
+        self,
+        delta_x: int = 0,
+        delta_y: int = 500,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
         """Scrolls page viewport."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "scroll_page", "delta_x": delta_x, "delta_y": delta_y},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "scroll_page"):
-            return await self.provider.scroll_page(delta_x, delta_y)
+            with self._with_provider_session_grant():
+                return await self.provider.scroll_page(delta_x, delta_y)
         return True
 
-    async def hover_element(self, selector: str) -> bool:
+    async def hover_element(
+        self,
+        selector: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
         """Hovers over target element."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "hover_element", "selector": selector},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "hover_element"):
-            return await self.provider.hover_element(selector)
+            with self._with_provider_session_grant():
+                return await self.provider.hover_element(selector)
         return True
 
     async def wait_for_idle(self, timeout_ms: int = 5000) -> bool:
         """Dynamic wait for network and DOM idle."""
         if hasattr(self.provider, "wait_for_idle"):
-            return await self.provider.wait_for_idle(timeout_ms)
+            with self._with_provider_session_grant():
+                return await self.provider.wait_for_idle(timeout_ms)
         return True
 
     async def list_tabs(self) -> List[Dict[str, Any]]:
         """Lists active browser tabs."""
         if hasattr(self.provider, "list_tabs"):
-            return await self.provider.list_tabs()
+            with self._with_provider_session_grant():
+                return await self.provider.list_tabs()
         return []
 
-    async def switch_tab(self, tab_id: str) -> bool:
+    async def switch_tab(
+        self,
+        tab_id: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
         """Switches active focus to target tab."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "switch_tab", "tab_id": tab_id},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "switch_tab"):
-            return await self.provider.switch_tab(tab_id)
+            with self._with_provider_session_grant():
+                return await self.provider.switch_tab(tab_id)
         return True
 
-    async def new_tab(self, url: str = "about:blank") -> Dict[str, Any]:
+    async def new_tab(
+        self,
+        url: str = "about:blank",
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Creates a new browser tab."""
+        self._authorize_browser_action(
+            "open_url",
+            {"url": url},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "new_tab"):
-            return await self.provider.new_tab(url)
+            with self._with_provider_session_grant():
+                return await self.provider.new_tab(url)
         return {}
 
-    async def close_tab(self, tab_id: str) -> bool:
+    async def close_tab(
+        self,
+        tab_id: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
         """Closes target tab."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "close_tab", "tab_id": tab_id},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "close_tab"):
-            return await self.provider.close_tab(tab_id)
+            with self._with_provider_session_grant():
+                return await self.provider.close_tab(tab_id)
         return True
 
     async def extract_structured_info(self, goal_query: str) -> Dict[str, Any]:
         """Goal-oriented web information extraction."""
         if hasattr(self.provider, "extract_structured_info"):
-            return await self.provider.extract_structured_info(goal_query)
+            with self._with_provider_session_grant():
+                return await self.provider.extract_structured_info(goal_query)
         obs = await self.observe_page()
         return {"source_url": obs.get("url"), "page_title": obs.get("title"), "extracted_facts": [obs.get("bodyText", "")[:200]]}
 
-    async def submit_form(self, form_selector: Optional[str] = None) -> bool:
+    async def submit_form(
+        self,
+        form_selector: Optional[str] = None,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
         """Submits target form or active form."""
+        self._authorize_browser_action(
+            "fill_form",
+            {"form_selector": form_selector},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "submit_form"):
-            return await self.provider.submit_form(form_selector)
+            with self._with_provider_session_grant():
+                return await self.provider.submit_form(form_selector)
         return await self.forms.submit_form(form_selector or "")
 
-    async def fill_form(self, form_selector: str, data: Dict[str, Any]) -> bool:
-        """Fill and submit form."""
+    async def fill_form(
+        self,
+        form_selector: str,
+        data: Dict[str, Any],
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        """Fill and submit form after ServerApprovalManager verification."""
+        self._authorize_browser_action(
+            "fill_form",
+            {"fields": data},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         await self.forms.fill_form_data(form_selector, data)
         return await self.forms.submit_form(form_selector)
 
+    async def download_file(
+        self,
+        url: str,
+        filename: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> str:
+        """Download file from page to workspace after ServerApprovalManager verification."""
+        resolved = self._guard.resolve_workspace_path(filename)
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "download_file", "url": url, "filename": str(resolved)},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
+        return await self.downloads.handle_download(url, str(resolved))
 
-    async def download_file(self, url: str, filename: str) -> str:
-        """Download file from page."""
-        return await self.downloads.handle_download(url, filename)
+    async def upload_file(
+        self,
+        selector: str,
+        file_path: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        """Upload workspace file via input element after ServerApprovalManager verification."""
+        resolved = self._guard.resolve_workspace_path(file_path)
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "upload_file", "selector": selector, "file_path": str(resolved)},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
+        return await self.uploads.upload_file(selector, str(resolved))
 
-    async def upload_file(self, selector: str, file_path: str) -> bool:
-        """Upload file via input element."""
-        return await self.uploads.upload_file(selector, file_path)
-
-    async def take_screenshot(self, output_path: str) -> str:
-        """Capture page screenshot."""
-        logger.info("Captured browser page screenshot", path=output_path)
+    async def take_screenshot(
+        self,
+        output_path: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> str:
+        """Capture page screenshot to workspace after ServerApprovalManager verification."""
+        resolved = self._guard.resolve_workspace_path(output_path)
+        self._authorize_browser_action(
+            "capture_screenshot",
+            {"filename": str(resolved)},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
+        logger.info("Captured browser page screenshot", path=str(resolved))
 
         if hasattr(self.provider, "screenshot"):
-            return await self.provider.screenshot(output_path)
+            with self._with_provider_session_grant():
+                return await self.provider.screenshot(str(resolved))
 
-        return output_path
+        return str(resolved)
 
-    async def screenshot(self, output_path: str) -> None:
+    async def screenshot(
+        self,
+        output_path: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> None:
         """Legacy helper matching existing calls."""
-        await self.take_screenshot(output_path)
+        await self.take_screenshot(output_path, approval_token=approval_token, user_id=user_id)
 
-    async def refresh(self) -> None:
+    async def refresh(
+        self,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> None:
         """Reload page."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "refresh"},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         await self.navigation.refresh()
         if hasattr(self.provider, "refresh"):
-            await self.provider.refresh()
+            with self._with_provider_session_grant():
+                await self.provider.refresh()
 
-    async def back(self) -> None:
+    async def back(
+        self,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> None:
         """Page back."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "back"},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         await self.navigation.back()
         if hasattr(self.provider, "back"):
-            await self.provider.back()
+            with self._with_provider_session_grant():
+                await self.provider.back()
 
-    async def forward(self) -> None:
+    async def forward(
+        self,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> None:
         """Page forward."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "forward"},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         await self.navigation.forward()
         if hasattr(self.provider, "forward"):
-            await self.provider.forward()
+            with self._with_provider_session_grant():
+                await self.provider.forward()
 
-    async def execute_javascript(self, script: str) -> Any:
-        """Execute JS in page context."""
+    async def execute_javascript(
+        self,
+        script: str,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Any:
+        """Execute JS in page context after ServerApprovalManager verification."""
+        self._authorize_browser_action(
+            "browser_action",
+            {"action": "execute_javascript", "script": script},
+            approval_token=approval_token,
+            user_id=user_id,
+        )
         if hasattr(self.provider, "_evaluate_js"):
-            return await self.provider._evaluate_js(script)
+            with self._with_provider_session_grant():
+                return await self.provider._evaluate_js(script)
         return await self.js.execute_js(script)
 

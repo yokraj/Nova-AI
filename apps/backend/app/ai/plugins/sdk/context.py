@@ -12,3 +12,5 @@ class PluginContext(BaseModel):
     workspace_path: str = "./"
     parameters: Dict[str, Any] = Field(default_factory=dict)
     granted_permissions: list = Field(default_factory=list)
+    approval_token: Optional[str] = None
+    user_id: Optional[str] = None

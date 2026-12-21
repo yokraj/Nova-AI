@@ -12,9 +12,8 @@ export class WindowsScreenAdapter {
       target: { rawTarget: 'screen' },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: 'SAFE',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });

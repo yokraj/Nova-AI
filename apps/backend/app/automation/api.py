@@ -5,8 +5,10 @@ inspect history events, and submit cancellation requests.
 """
 
 from typing import Any, Dict
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+
+from app.identity.infrastructure.rbac import PermissionChecker
 
 from app.automation.models import Workflow, WorkflowResult
 from app.automation.services import WorkflowService
@@ -25,7 +27,10 @@ class ExecuteWorkflowRequest(BaseModel):
 
 
 @router.post(
-    "/", response_model=Workflow, status_code=status.HTTP_201_CREATED
+    "/",
+    response_model=Workflow,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(PermissionChecker("platform:write"))],
 )
 def create_workflow(payload: Workflow) -> Any:
     """Creates a new workflow configuration schema in memory."""
@@ -38,7 +43,11 @@ def create_workflow(payload: Workflow) -> Any:
         )
 
 
-@router.post("/{id}/execute", response_model=WorkflowResult)
+@router.post(
+    "/{id}/execute",
+    response_model=WorkflowResult,
+    dependencies=[Depends(PermissionChecker("platform:write"))],
+)
 async def execute_workflow(id: str, payload: ExecuteWorkflowRequest) -> Any:
     """Triggers workflow execution task flow."""
     service = resolve(WorkflowService)
@@ -54,7 +63,10 @@ async def execute_workflow(id: str, payload: ExecuteWorkflowRequest) -> Any:
         )
 
 
-@router.get("/{id}/status")
+@router.get(
+    "/{id}/status",
+    dependencies=[Depends(PermissionChecker("platform:read"))],
+)
 def get_workflow_status(id: str) -> Any:
     """Inspects the current workflow execution status state."""
     service = resolve(WorkflowService)
@@ -67,7 +79,10 @@ def get_workflow_status(id: str) -> Any:
     return {"id": workflow.id, "status": workflow.status}
 
 
-@router.get("/{id}/history")
+@router.get(
+    "/{id}/history",
+    dependencies=[Depends(PermissionChecker("platform:read"))],
+)
 def get_workflow_history(id: str) -> Any:
     """Retrieves step transition events history logs list."""
     service = resolve(WorkflowService)
@@ -80,7 +95,10 @@ def get_workflow_history(id: str) -> Any:
     return context.history
 
 
-@router.post("/{id}/cancel")
+@router.post(
+    "/{id}/cancel",
+    dependencies=[Depends(PermissionChecker("platform:write"))],
+)
 async def cancel_workflow(id: str) -> Any:
     """Requests active workflow execution task cancellation."""
     service = resolve(WorkflowService)

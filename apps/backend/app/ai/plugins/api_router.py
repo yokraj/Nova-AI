@@ -22,6 +22,8 @@ class ApiRouter:
         parameters: Dict[str, Any],
         agent_id: str = "system",
         mission_id: Optional[str] = None,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> ExecutionResult:
         """Route request directly to execution manager."""
         logger.debug("Routing plugin API request", plugin_id=plugin_id, capability=capability_name)
@@ -31,4 +33,6 @@ class ApiRouter:
             parameters=parameters,
             agent_id=agent_id,
             mission_id=mission_id,
+            approval_token=approval_token,
+            user_id=user_id,
         )

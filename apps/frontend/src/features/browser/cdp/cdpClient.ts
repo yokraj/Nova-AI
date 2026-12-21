@@ -14,9 +14,8 @@ export class CdpClient {
       parameters: { cdpPort },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: 'SAFE',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });
@@ -42,9 +41,8 @@ export class CdpClient {
       target: { rawTarget: 'tabs' },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: 'SAFE',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });
@@ -75,9 +73,8 @@ export class CdpClient {
       parameters: { url, tabId },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: 'SAFE',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });
@@ -103,9 +100,8 @@ export class CdpClient {
       target: { rawTarget: 'dom', tabId },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: 'SAFE',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });
@@ -150,9 +146,8 @@ export class CdpClient {
       parameters: { textQuery: targetQuery, selector },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: 'LOW',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });
@@ -180,9 +175,8 @@ export class CdpClient {
       parameters: { textPayload: text, selector },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: 'LOW',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });
@@ -210,9 +204,8 @@ export class CdpClient {
       parameters: { selector, timeoutMs },
       authorization: {
         userId: 'local-user',
-        sessionToken: 'session-valid',
+        sessionToken: '',
         riskLevel: 'SAFE',
-        isApproved: true,
       },
       timestamp: new Date().toISOString(),
     });

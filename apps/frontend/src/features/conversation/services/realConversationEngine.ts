@@ -168,7 +168,13 @@ export async function executeRealStreamingResponse(
 
     if (res.ok) {
       const data = await res.json();
-      const content = data.content || '';
+      const pendingCall = Array.isArray(data?.tool_calls)
+        ? data.tool_calls.find((tc: any) => tc?.requires_approval && tc?.approval_id)
+        : null;
+      let content = data.content || '';
+      if (data?.verification?.execution_status === 'NEEDS_APPROVAL' && pendingCall?.approval_id) {
+        content = `${content}\n\n**Approval Required**: \`${pendingCall.approval_id}\` for tool \`${pendingCall.tool_name || 'sensitive_action'}\`.`.trim();
+      }
       if (content) {
         onUpdate({
           isComplete: true,

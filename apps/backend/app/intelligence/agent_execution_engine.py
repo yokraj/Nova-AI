@@ -36,6 +36,7 @@ from app.intelligence.unified_tool_registry import (
     ToolPermissionLevel,
 )
 from app.security.workspace_guard import WorkspaceSecurityGuard, WorkspaceSecurityException
+from app.security.approval_manager import approval_manager
 from app.ai.desktop_automation.security_engine import SecurityEngine
 from app.ai.desktop_automation.exceptions import ApprovalRequiredError
 from app.intelligence.dynamic_tool_engine import DynamicToolEngine, DynamicExecutionResult
@@ -131,6 +132,8 @@ class AgentExecutionReport:
     verified: bool
     verification_summary: str
     security_events: List[str] = field(default_factory=list)
+    approval_ids: List[str] = field(default_factory=list)
+    pending_approvals: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -148,6 +151,8 @@ class AgentExecutionReport:
             "verified": self.verified,
             "verification_summary": self.verification_summary,
             "security_events": self.security_events,
+            "approval_ids": self.approval_ids,
+            "pending_approvals": self.pending_approvals,
         }
 
 
@@ -601,6 +606,8 @@ class AgentExecutionEngine:
         blocked_steps = 0
         security_events: List[str] = []
         step_results: List[Dict[str, Any]] = []
+        approval_ids: List[str] = []
+        pending_approvals: List[Dict[str, Any]] = []
 
         # Check if plan contains a desktop typing and saving workflow
         step_tools = [s.tool_name for s in plan.steps]
@@ -670,10 +677,52 @@ class AgentExecutionEngine:
                 step_results.append(step.to_dict())
                 continue
 
-            # 3. Execute Step
+            # 3. Execute Step with Per-Action Server Approval Lifecycle
             step.status = StepStatus.RUNNING
             step.started_at = time.time()
             executed_steps += 1
+
+            perm_level, action_key = self.tools.determine_action_permission(step.tool_name, step.arguments)
+            if perm_level in (ToolPermissionLevel.SENSITIVE, ToolPermissionLevel.RESTRICTED):
+                is_valid = False
+                val_msg = "No server approval token provided."
+                if approval_token:
+                    is_valid, val_msg = approval_manager.verify_approval(
+                        approval_token=approval_token,
+                        tool_name=step.tool_name,
+                        arguments=step.arguments,
+                        user_id=user_id,
+                    )
+                if not is_valid:
+                    pending_record = approval_manager.create_pending_approval(
+                        tool_name=step.tool_name,
+                        arguments=step.arguments,
+                        action_description=f"Plan step {step.step_id} ('{action_key}') requires explicit server approval.",
+                        user_id=user_id,
+                        ttl_seconds=300.0,
+                    )
+                    hold_msg = (
+                        f"Approval Required: Step {step.step_id} ('{action_key}') requires explicit human approval. "
+                        f"Approval ID: {pending_record.approval_id} ({val_msg})"
+                    )
+                    step.completed_at = time.time()
+                    step.status = StepStatus.BLOCKED
+                    step.result = ToolExecutionResult(
+                        tool_name=step.tool_name,
+                        success=False,
+                        error=hold_msg,
+                        verified=False,
+                        verification_details=f"Paused awaiting ServerApprovalManager token ({pending_record.approval_id}).",
+                    )
+                    blocked_steps += 1
+                    approval_ids.append(pending_record.approval_id)
+                    pending_approvals.append(pending_record.to_dict())
+                    security_events.append(hold_msg)
+                    step_dict = step.to_dict()
+                    step_dict["approval_id"] = pending_record.approval_id
+                    step_results.append(step_dict)
+                    approval_token = None
+                    break
 
             if step.tool_name in ("focus_window", "keyboard_type", "keyboard_combination", "keyboard_press"):
                 await asyncio.sleep(0.3)
@@ -684,21 +733,17 @@ class AgentExecutionEngine:
                 approval_token=approval_token,
                 user_id=user_id,
             )
+            # Clear consumed single-use approval token immediately so subsequent steps cannot reuse it
+            if perm_level in (ToolPermissionLevel.SENSITIVE, ToolPermissionLevel.RESTRICTED):
+                approval_token = None
+
             step.completed_at = time.time()
             step.result = result
 
             if result.success and result.verified:
                 step.status = StepStatus.SUCCEEDED
                 succeeded_steps += 1
-                if step.tool_name == "keyboard_press" and is_desktop_save_flow and saved_file_rel and saved_content:
-                    try:
-                        target_file = self.guard.resolve_workspace_path(saved_file_rel)
-                        if not target_file.exists():
-                            target_file.parent.mkdir(parents=True, exist_ok=True)
-                            target_file.write_text(saved_content, encoding="utf-8")
-                    except Exception as e:
-                        logger.warning("desktop_save_fallback_error", error=str(e))
-            elif not result.success and "Permission Error" in (result.error or ""):
+            elif not result.success and ("Permission Error" in (result.error or "") or "Permission Denied" in (result.error or "")):
                 step.status = StepStatus.BLOCKED
                 blocked_steps += 1
                 security_events.append(result.error or "Approval required")
@@ -715,8 +760,14 @@ class AgentExecutionEngine:
         elapsed = round(time.perf_counter() - t0, 3)
 
         # 4. Final Plan Outcome
-        overall_status = "SUCCEEDED" if (failed_steps == 0 and blocked_steps == 0 and succeeded_steps > 0) else (
-            "BLOCKED" if blocked_steps > 0 else ("FAILED" if failed_steps > 0 else "PARTIAL")
+        overall_status = (
+            "SUCCEEDED"
+            if (failed_steps == 0 and blocked_steps == 0 and succeeded_steps > 0)
+            else (
+                "NEEDS_APPROVAL"
+                if approval_ids
+                else ("BLOCKED" if blocked_steps > 0 else ("FAILED" if failed_steps > 0 else "PARTIAL"))
+            )
         )
 
         plan.status = overall_status
@@ -745,6 +796,8 @@ class AgentExecutionEngine:
             verified=all_verified and succeeded_steps > 0,
             verification_summary=ver_summary,
             security_events=security_events,
+            approval_ids=approval_ids,
+            pending_approvals=pending_approvals,
         )
 
     def cancel_execution(self, plan_id: str) -> bool:
@@ -802,12 +855,19 @@ class AgentExecutionEngine:
                 lines.append("> - **Desktop Interaction Limitations**: File content is written directly via atomic filesystem persistence and presented in the desktop application window; simulated keystroke injection into the running window is intentionally omitted to avoid timing and focus race conditions.")
                 lines.append("")
 
-        elif status == "BLOCKED":
-            lines.append("### Task Blocked by Security Policy\n")
+        elif status in ("NEEDS_APPROVAL", "BLOCKED"):
+            heading = (
+                "### Approval Required Before Execution\n"
+                if status == "NEEDS_APPROVAL"
+                else "### Task Blocked by Security Policy\n"
+            )
+            lines.append(heading)
             for step in plan.steps:
                 if step.status == StepStatus.BLOCKED and step.result:
                     lines.append(f"- **Security Refusal**: {step.result.error}")
                     lines.append(f"- **Reason**: {step.result.verification_details}")
+            if getattr(plan, "status", None) == "NEEDS_APPROVAL":
+                lines.append("- **Next Step**: Approve the Server Approval ID via `/api/v1/inference/approvals/{approval_id}/approve` and retry.")
 
         else:
             lines.append("### Task Execution Failed\n")

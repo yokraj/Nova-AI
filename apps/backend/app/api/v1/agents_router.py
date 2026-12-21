@@ -10,8 +10,11 @@ from sqlalchemy import select
 
 from app.database.session import get_db
 from app.database.models.agent_model import AgentModel, AgentExecutionModel
+from app.identity.infrastructure.rbac import PermissionChecker
 
 router = APIRouter(prefix="/agents", tags=["agents"])
+require_platform_read = Depends(PermissionChecker("platform:read"))
+require_platform_write = Depends(PermissionChecker("platform:write"))
 
 
 class AgentCreateSchema(BaseModel):
@@ -24,7 +27,10 @@ class AgentCreateSchema(BaseModel):
 
 class AgentExecutionRequest(BaseModel):
     goal: str
-    is_user_approved: bool = False
+    approval_token: Optional[str] = Field(
+        default=None,
+        description="Server-issued single-use approval token for sensitive steps",
+    )
     time_budget_sec: float = 60.0
 
 
@@ -43,7 +49,7 @@ def format_agent(agent: AgentModel) -> dict:
     }
 
 
-@router.post("", response_model=dict, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=dict, status_code=status.HTTP_201_CREATED, dependencies=[require_platform_write])
 async def create_agent(
     payload: AgentCreateSchema,
     db: AsyncSession = Depends(get_db)
@@ -61,7 +67,7 @@ async def create_agent(
     return format_agent(agent)
 
 
-@router.get("", response_model=List[dict])
+@router.get("", response_model=List[dict], dependencies=[require_platform_read])
 async def list_agents(db: AsyncSession = Depends(get_db)):
     stmt = select(AgentModel)
     result = await db.execute(stmt)
@@ -69,7 +75,7 @@ async def list_agents(db: AsyncSession = Depends(get_db)):
     return [format_agent(a) for a in agents]
 
 
-@router.get("/{agent_id}", response_model=dict)
+@router.get("/{agent_id}", response_model=dict, dependencies=[require_platform_read])
 async def get_agent(agent_id: str, db: AsyncSession = Depends(get_db)):
     try:
         u_id = uuid.UUID(agent_id)
@@ -89,15 +95,19 @@ async def get_agent(agent_id: str, db: AsyncSession = Depends(get_db)):
 async def execute_agent_task(
     payload: AgentExecutionRequest,
     db: AsyncSession = Depends(get_db),
+    claims: dict = Depends(PermissionChecker("inference:chat")),
 ):
     """Executes a natural language user goal using the Unified Agent Execution Engine."""
     from app.intelligence.agent_execution_engine import AgentExecutionEngine
+
+    user_id = claims.get("user_id")
     engine = AgentExecutionEngine()
     analysis = engine.understand_task(payload.goal)
     plan = engine.create_plan(payload.goal, analysis)
     report = await engine.execute_plan(
         plan,
         time_budget_sec=payload.time_budget_sec,
-        is_user_approved=payload.is_user_approved,
+        approval_token=payload.approval_token,
+        user_id=user_id,
     )
     return report.to_dict()

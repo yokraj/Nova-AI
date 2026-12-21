@@ -17,10 +17,14 @@ class ApprovalQueue:
         self._pending[item.approval_id] = item
 
     def resolve(self, approval_id: str, approved: bool) -> Optional[ApprovalItem]:
-        """Resolves request status, moving it to history log files."""
+        """Disabled independent boolean resolution; all approvals must go through ServerApprovalManager."""
+        if approved:
+            raise PermissionError(
+                "Security Policy: Legacy boolean ApprovalQueue.resolve is disabled; use ServerApprovalManager."
+            )
         item = self._pending.pop(approval_id, None)
         if item:
-            item.status = "approved" if approved else "rejected"
+            item.status = "rejected"
             item.resolved_at = datetime.utcnow()
             self._history.append(item)
             return item

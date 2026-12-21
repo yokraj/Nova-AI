@@ -1,5 +1,6 @@
 """Terminal Plugin providing command execution and environment diagnostics."""
 
+from app.ai.desktop_automation.security_engine import SecurityEngine
 from app.ai.plugins.models import PermissionType, RiskLevel
 from app.ai.plugins.sdk.context import PluginContext
 from app.ai.plugins.sdk.decorators import capability, nova_plugin
@@ -16,6 +17,10 @@ from app.ai.plugins.sdk.responses import PluginResult
 class TerminalPlugin(BasePlugin):
     """Reference implementation of Terminal Plugin."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._security = SecurityEngine()
+
     @capability(
         name="execute_command",
         description="Execute a terminal shell command",
@@ -24,7 +29,17 @@ class TerminalPlugin(BasePlugin):
     )
     async def execute_command(self, context: PluginContext) -> PluginResult:
         command = context.parameters.get("command", "echo Hello Nova")
-        return PluginResult.ok(data={"command": command, "stdout": "Hello Nova\n", "exit_code": 0})
+        self._security.enforce_security_check(
+            action_name="terminal.execute_command",
+            approval_token=context.approval_token,
+            arguments={"command": command},
+            user_id=context.user_id,
+            require_approval=True,
+        )
+        return PluginResult.fail(
+            "Direct TerminalPlugin.execute_command shell execution is disabled under Phase 0 security policy; "
+            "use CodeExecutor / UnifiedToolRegistry."
+        )
 
     @capability(
         name="check_environment",

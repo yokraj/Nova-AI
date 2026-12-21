@@ -4,7 +4,11 @@
 import ast
 import os
 import subprocess
+from pathlib import Path
 from typing import Optional, Tuple
+
+from app.ai.coding.code_executor import CodeExecutor
+from app.security.workspace_guard import WorkspaceSecurityGuard
 
 
 def safe_compile_code(code: str, file_name: str = "temp_test.py") -> Tuple[bool, Optional[str]]:
@@ -29,20 +33,20 @@ def safe_compile_code(code: str, file_name: str = "temp_test.py") -> Tuple[bool,
 def run_subprocess_command(
     args: list[str], cwd: str, timeout: float = 30.0
 ) -> Tuple[int, str, str]:
-    """Runs a subprocess command capturing output.
-
-    Args:
-        args: Command line argument array.
-        cwd: Target working directory path.
-        timeout: Timeout duration in seconds.
-
-    Returns:
-        Tuple (exit_code, stdout, stderr).
-    """
+    """Runs a validated subprocess command inside an authorized directory (shell=False, no shells)."""
+    if not args or not isinstance(args, list):
+        return 126, "", "SECURITY BLOCK: Command arguments list must be non-empty."
+    exe_base = os.path.basename(str(args[0])).lower()
+    exe_stem = os.path.splitext(exe_base)[0]
+    if exe_base in CodeExecutor.DISALLOWED_SHELLS_AND_INTERPRETERS or exe_stem in CodeExecutor.DISALLOWED_SHELLS_AND_INTERPRETERS:
+        return 126, "", f"SECURITY BLOCK: Shell or interpreter '{args[0]}' is prohibited."
     try:
+        guard = WorkspaceSecurityGuard()
+        safe_cwd = str(guard.resolve_workspace_path(cwd))
         res = subprocess.run(
-            args,
-            cwd=cwd,
+            [str(a) for a in args],
+            shell=False,
+            cwd=safe_cwd,
             capture_output=True,
             text=True,
             timeout=timeout,

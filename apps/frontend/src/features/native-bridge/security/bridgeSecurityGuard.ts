@@ -41,11 +41,18 @@ export class BridgeSecurityGuard {
       }
     }
 
-    // Shell injection guard
+    // Shell injection guard on target and process parameters
     if (request.target?.rawTarget) {
       const rawSafe = this.commandGuard.isSafe(request.target.rawTarget);
       if (!rawSafe) {
         return { valid: false, reason: 'Shell injection or unsafe character detected in raw target.' };
+      }
+    }
+
+    if (request.parameters?.processName) {
+      const procSafe = this.commandGuard.isSafe(request.parameters.processName);
+      if (!procSafe || /[*?]/.test(request.parameters.processName)) {
+        return { valid: false, reason: 'Unsafe or wildcard processName rejected.' };
       }
     }
 

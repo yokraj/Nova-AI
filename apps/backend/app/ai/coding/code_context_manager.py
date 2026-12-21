@@ -8,10 +8,12 @@ import os
 import re
 import ast
 import subprocess
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 import structlog
 
 from app.ai.memory.working_memory import WorkingMemoryManager
+from app.security.workspace_guard import WorkspaceSecurityGuard
 
 logger = structlog.get_logger("code_context_manager")
 
@@ -21,13 +23,24 @@ class CodeContextManager:
 
     def __init__(self, root_dir: str = ".") -> None:
         self.root_dir = os.path.abspath(root_dir)
+        self._guard = WorkspaceSecurityGuard(root_dir=Path(self.root_dir))
         self.working_memory = WorkingMemoryManager.get_instance()
 
     def search_codebase(
         self, query: str, search_type: str = "text", target_dir: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """Searches local codebase for text, symbol, function, or class references."""
-        root = os.path.abspath(target_dir or self.root_dir)
+        if not isinstance(query, str) or not query or "\0" in query:
+            return []
+
+        if target_dir:
+            root_path = self._guard.resolve_workspace_path(target_dir)
+            if not root_path.exists() or not root_path.is_dir():
+                return []
+            root = str(root_path)
+        else:
+            root = self.root_dir
+
         results = []
 
         if search_type == "symbol" or search_type == "function" or search_type == "class":
@@ -43,9 +56,11 @@ class CodeContextManager:
     def _search_text(self, root_dir: str, query: str) -> List[Dict[str, Any]]:
         """Performs fast text/regex search using ripgrep or Python walk fallback."""
         results = []
+        if not isinstance(query, str) or not query or "\0" in query:
+            return results
         try:
-            cmd = ["rg", "-n", "-i", "--max-columns", "200", query, root_dir]
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            cmd = ["rg", "-n", "-i", "--max-columns", "200", "--", query, root_dir]
+            res = subprocess.run(cmd, shell=False, capture_output=True, text=True, check=False, timeout=15)
             if res.returncode == 0:
                 for line in res.stdout.splitlines()[:50]:
                     parts = line.split(":", 2)

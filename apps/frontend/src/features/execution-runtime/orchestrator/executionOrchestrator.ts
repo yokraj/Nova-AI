@@ -34,7 +34,38 @@ export class ExecutionOrchestrator {
       return result;
     }
 
-    // Step 2: Policy & Authorization Evaluation
+    // Step 2: Central Backend Security Boundary & Policy Evaluation
+    // Secondary frontend runtimes must route sensitive OS/filesystem actions through FastAPI + ServerApprovalManager.
+    const privilegedCapabilities = new Set([
+      'FILE_SYSTEM',
+      'FILE_SYSTEM_CONTROL',
+      'APPLICATION_CONTROL',
+      'SYSTEM_CONTROL',
+      'COMPUTER_CONTROL',
+      'BROWSER_CONTROL',
+    ]);
+    if (
+      privilegedCapabilities.has(request.capability) &&
+      (!context?.serverApprovalToken || !context.serverApprovalToken.trim())
+    ) {
+      const result: ExecutionResult = {
+        executionId: request.executionId,
+        status: 'DENIED',
+        capability: request.capability,
+        action: request.action,
+        target: request.target,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        durationSeconds: 0,
+        verification: 'VERIFICATION_FAILED',
+        message:
+          'Direct frontend ExecutionOrchestrator execution is disabled without a FastAPI ServerApprovalManager token. Route execution through /api/v1/inference/chat.',
+        error: 'DIRECT_FRONTEND_EXECUTION_DISABLED',
+      };
+      this.auditLogger.record(request, result);
+      return result;
+    }
+
     const policyEval = this.policyEngine.evaluate(request, context);
     if (!policyEval.allowed) {
       const result: ExecutionResult = {

@@ -55,15 +55,29 @@ class MissionExecutor(IMissionExecutor):
                     logger.info("Mission cancelled before step", mission_id=plan.mission_id, step_id=step.step_id)
                     break
 
-                # 1. Approval check
+                step_params = dict(step.parameters or {})
+                step_token = step_params.get("approval_token") or (plan.metadata or {}).get("approval_token")
+                step_user = step_params.get("user_id") or (plan.metadata or {}).get("user_id")
+
+                # 1. Approval check (non-consuming pre-flight; atomic consumption at PluginEngine boundary)
                 if step.requires_approval or self.approval_handler._is_dangerous_step(step):
                     plan.state = ExecutionState.WAITING_APPROVAL
-                    await self.approval_handler.verify_approval(plan.mission_id, step)
+                    await self.approval_handler.verify_approval(
+                        plan.mission_id,
+                        step,
+                        approval_token=step_token,
+                        user_id=step_user,
+                    )
                     plan.state = ExecutionState.RUNNING
 
                 # 2. Step execution via scheduler
                 async def _exec_fn():
-                    return await self.plugin_executor.execute_step(step, context.dump_data()["shared"])
+                    return await self.plugin_executor.execute_step(
+                        step,
+                        context.dump_data()["shared"],
+                        approval_token=step_token,
+                        user_id=step_user,
+                    )
 
                 try:
                     output = await self.scheduler.schedule_step(step, _exec_fn)

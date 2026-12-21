@@ -1,3 +1,5 @@
+import os from 'os';
+import path from 'path';
 import { WindowsApplicationDiscovery } from '../services/windowsApplicationDiscovery';
 
 
@@ -35,16 +37,6 @@ export class ExecutableRegistry {
       },
     ],
     [
-      'TERMINAL',
-      {
-        id: 'TERMINAL',
-        name: 'Windows Terminal',
-        aliases: ['terminal', 'windows terminal', 'cmd', 'command prompt', 'powershell', 'wt'],
-        windowsCommand: 'wt',
-        processNames: ['WindowsTerminal.exe', 'cmd.exe', 'powershell.exe'],
-      },
-    ],
-    [
       'SPOTIFY',
       {
         id: 'SPOTIFY',
@@ -74,14 +66,81 @@ export class ExecutableRegistry {
         processNames: ['CalculatorApp.exe', 'calc.exe', 'Calculator.exe'],
       },
     ],
+    [
+      'EXPLORER',
+      {
+        id: 'EXPLORER',
+        name: 'File Explorer',
+        aliases: ['explorer', 'file explorer', 'explorer.exe'],
+        windowsCommand: 'explorer',
+        processNames: ['explorer.exe'],
+      },
+    ],
+    [
+      'MSEDGE',
+      {
+        id: 'MSEDGE',
+        name: 'Microsoft Edge',
+        aliases: ['msedge', 'edge', 'microsoft edge', 'msedge.exe'],
+        windowsCommand: 'msedge',
+        processNames: ['msedge.exe'],
+      },
+    ],
+  ]);
+
+  private disallowedInterpreters = new Set([
+    'cmd',
+    'cmd.exe',
+    'powershell',
+    'powershell.exe',
+    'pwsh',
+    'pwsh.exe',
+    'powershell_ise',
+    'powershell_ise.exe',
+    'wt',
+    'wt.exe',
+    'windowsterminal',
+    'windowsterminal.exe',
+    'terminal',
+    'windows terminal',
+    'command prompt',
+    'bash',
+    'bash.exe',
+    'sh',
+    'sh.exe',
+    'wsl',
+    'wsl.exe',
+    'wscript',
+    'wscript.exe',
+    'cscript',
+    'cscript.exe',
+    'mshta',
+    'mshta.exe',
+    'regsvr32',
+    'regsvr32.exe',
+    'rundll32',
+    'rundll32.exe',
+    'conhost',
+    'conhost.exe',
+    'python',
+    'python.exe',
+    'python3',
+    'python3.exe',
+    'py',
+    'py.exe',
+    'node',
+    'node.exe',
   ]);
 
   resolveExecutable(inputAlias: string): TrustedExecutable | null {
     if (!inputAlias) return null;
     const clean = inputAlias.trim().toLowerCase();
 
-    // Rejection guard: path traversal
+    // Rejection guard: path traversal and prohibited shells/interpreters
     if (clean.includes('..') || clean.includes('/') || clean.includes('\\')) {
+      return null;
+    }
+    if (this.disallowedInterpreters.has(clean)) {
       return null;
     }
 
@@ -95,10 +154,6 @@ export class ExecutableRegistry {
     const safeSystemApps: Record<string, { name: string; cmd: string; procs: string[] }> = {
       'mspaint': { name: 'Paint', cmd: 'mspaint', procs: ['mspaint.exe'] },
       'mspaint.exe': { name: 'Paint', cmd: 'mspaint', procs: ['mspaint.exe'] },
-      'cmd': { name: 'Command Prompt', cmd: 'cmd', procs: ['cmd.exe'] },
-      'cmd.exe': { name: 'Command Prompt', cmd: 'cmd', procs: ['cmd.exe'] },
-      'powershell': { name: 'PowerShell', cmd: 'powershell', procs: ['powershell.exe'] },
-      'powershell.exe': { name: 'PowerShell', cmd: 'powershell', procs: ['powershell.exe'] },
     };
 
     if (safeSystemApps[clean]) {
@@ -116,23 +171,59 @@ export class ExecutableRegistry {
   }
 
   async resolveExecutableAsync(inputAlias: string): Promise<TrustedExecutable | null> {
-    const syncRes = this.resolveExecutable(inputAlias);
-    if (syncRes) return syncRes;
+    if (!inputAlias) return null;
+    const clean = inputAlias.trim().toLowerCase();
+    if (this.disallowedInterpreters.has(clean)) {
+      return null;
+    }
+
+    // Strict allowlist gate: only applications in trustedMap or safeSystemApps may be launched.
+    const trusted = this.resolveExecutable(inputAlias);
+    if (!trusted) {
+      return null;
+    }
 
     const discovered = await this.discovery.resolveApplication(inputAlias);
     if (discovered) {
+      const cmdRaw = discovered.targetCommand.trim();
+      const baseCmd = cmdRaw.toLowerCase().split(/[\\/]/).pop() || '';
+      const resolvedCmd = path.win32.resolve(cmdRaw).toLowerCase();
+      const homeDir = os.homedir();
+      const localAppData = process.env.LOCALAPPDATA || path.win32.join(homeDir, 'AppData', 'Local');
+      const appData = process.env.APPDATA || path.win32.join(homeDir, 'AppData', 'Roaming');
+      const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+      const pf = process.env.ProgramFiles || 'C:\\Program Files';
+      const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+
+      const anchoredPrefixes = [
+        path.win32.resolve(sysRoot).toLowerCase(),
+        path.win32.resolve(pf).toLowerCase(),
+        path.win32.resolve(pf86).toLowerCase(),
+        path.win32.resolve(localAppData, 'Programs').toLowerCase(),
+        path.win32.resolve(localAppData, 'Google', 'Chrome').toLowerCase(),
+        path.win32.resolve(appData, 'Spotify').toLowerCase(),
+      ];
+
+      const isTrustedDir = anchoredPrefixes.some(
+        (prefix) => resolvedCmd.startsWith(prefix + '\\')
+      );
+      if (
+        this.disallowedInterpreters.has(baseCmd) ||
+        !baseCmd.endsWith('.exe') ||
+        !isTrustedDir ||
+        this.disallowedInterpreters.has(discovered.applicationName.toLowerCase())
+      ) {
+        return trusted;
+      }
       return {
-        id: discovered.applicationName.toUpperCase().replace(/\s+/g, '_'),
-        name: discovered.applicationName,
-        aliases: [inputAlias.toLowerCase(), discovered.applicationName.toLowerCase()],
+        ...trusted,
         windowsCommand: discovered.targetCommand,
-        processNames: discovered.processNames,
         source: discovered.source,
         confidence: discovered.confidence,
       };
     }
 
-    return null;
+    return trusted;
   }
 
   isTrustedAlias(inputAlias: string): boolean {

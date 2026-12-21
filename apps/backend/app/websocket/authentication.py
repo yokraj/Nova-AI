@@ -40,12 +40,13 @@ def authenticate_websocket_connection(websocket: WebSocket, token: Optional[str]
         jwt_token = extract_token_from_websocket(websocket, token)
     except WebSocketAuthenticationError as auth_err:
         from app.core.config import settings
-        if settings.DEBUG:
+        client_host = websocket.client.host if websocket.client else None
+        if settings.DEBUG and client_host in ("127.0.0.1", "::1", "localhost", "testclient"):
             logger.info("websocket_auth_dev_fallback_active")
             return {
                 "user_id": "00000000-0000-0000-0000-000000000001",
-                "role": "admin",
-                "permissions": ROLE_PERMISSIONS.get("admin", set()),
+                "role": "user",
+                "permissions": ROLE_PERMISSIONS.get("user", set()),
             }
         raise auth_err
 

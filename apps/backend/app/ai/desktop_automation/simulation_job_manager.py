@@ -14,6 +14,9 @@ import subprocess
 import structlog
 from pydantic import BaseModel, Field
 
+from app.security.workspace_guard import WorkspaceSecurityGuard
+from app.ai.desktop_automation.security_engine import SecurityEngine
+
 logger = structlog.get_logger("simulation_job_manager")
 
 
@@ -94,6 +97,24 @@ class SimulationJobManager:
             cls._instance = SimulationJobManager()
         return cls._instance
 
+    def _validate_blender_executable(self, blender_executable: str) -> str:
+        """Validates Blender binary name and trusted install path."""
+        import shutil
+        resolved = shutil.which(blender_executable) if not os.path.isabs(blender_executable) else blender_executable
+        if not resolved:
+            raise FileNotFoundError(f"Blender executable '{blender_executable}' not found.")
+        canonical = os.path.normcase(os.path.realpath(resolved))
+        base = os.path.basename(canonical)
+        if base not in {"blender.exe", "blender"}:
+            raise PermissionError(f"Security Violation: Arbitrary executable '{blender_executable}' is not Blender.")
+        trusted_prefixes = (
+            os.path.normcase(r"C:\Program Files"),
+            os.path.normcase(r"C:\Program Files (x86)"),
+        )
+        if not any(canonical.startswith(p + os.sep) for p in trusted_prefixes):
+            raise PermissionError(f"Security Violation: Blender executable '{resolved}' must reside in Program Files.")
+        return os.path.realpath(resolved)
+
     def submit_job(
         self,
         job_id: Optional[str],
@@ -105,8 +126,29 @@ class SimulationJobManager:
         start_frame: int = 1,
         end_frame: int = 25,
         timeout_sec: float = 60.0,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> SimulationJob:
-        """Submits a new async simulation bake job using background subprocess execution."""
+        """Submits a new async simulation bake job after ServerApprovalManager & workspace validation."""
+        guard = WorkspaceSecurityGuard()
+        verified_exe = self._validate_blender_executable(blender_executable)
+        verified_script = str(guard.resolve_workspace_path(script_path))
+        verified_cache = str(guard.resolve_workspace_path(cache_dir)) if cache_dir else None
+        verified_scene = str(guard.resolve_workspace_path(scene_file)) if scene_file else None
+
+        SecurityEngine().enforce_security_check(
+            action_name="simulation_job_submit",
+            approval_token=approval_token,
+            arguments={
+                "blender_executable": verified_exe,
+                "script_path": verified_script,
+                "cache_dir": verified_cache,
+                "scene_file": verified_scene,
+            },
+            user_id=user_id,
+            require_approval=True,
+        )
+
         final_job_id = job_id or f"NOVA-SIM-{uuid.uuid4().hex[:8]}"
         if final_job_id in self._jobs and self._jobs[final_job_id].state in (
             SimulationJobState.RUNNING,
@@ -117,22 +159,23 @@ class SimulationJobManager:
         job = SimulationJob(
             job_id=final_job_id,
             sim_type=sim_type,
-            cache_dir=cache_dir,
-            scene_file=scene_file,
+            cache_dir=verified_cache,
+            scene_file=verified_scene,
             start_frame=start_frame,
             end_frame=end_frame,
             timeout_sec=timeout_sec,
         )
-        job.script_path = script_path
+        job.script_path = verified_script
 
-        cmd = [blender_executable]
-        if scene_file and os.path.exists(scene_file):
-            cmd.append(scene_file)
-        cmd.extend(["--background", "--python", script_path])
+        cmd = [verified_exe]
+        if verified_scene and os.path.exists(verified_scene):
+            cmd.append(verified_scene)
+        cmd.extend(["--background", "--python", verified_script])
 
         try:
             job.process = subprocess.Popen(
                 cmd,
+                shell=False,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

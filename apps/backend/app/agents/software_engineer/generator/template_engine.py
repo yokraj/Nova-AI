@@ -27,18 +27,19 @@ class {{ClassName}}:
 """,
     "fastapi_endpoint": """from fastapi import APIRouter, Depends, HTTPException, status
 from typing import List
+from app.identity.infrastructure.rbac import PermissionChecker
 
 router = APIRouter(prefix="/{{Prefix}}", tags=["{{Tag}}"])
 
 
-@router.post("/", status_code=status.HTTP_201_CREATED)
+@router.post("/", status_code=status.HTTP_201_CREATED, dependencies=[Depends(PermissionChecker("platform:write"))])
 async def create_{{EntityLower}}(payload: dict):
     \"\"\"Creates a new {{Entity}} record.
     \"\"\"
     return {"status": "created", "data": payload}
 
 
-@router.get("/", response_model=List[dict])
+@router.get("/", response_model=List[dict], dependencies=[Depends(PermissionChecker("platform:read"))])
 async def list_{{EntityLower}}s():
     \"\"\"Lists all {{Entity}} records.
     \"\"\"

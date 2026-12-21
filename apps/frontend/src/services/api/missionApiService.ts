@@ -89,9 +89,9 @@ export class MissionApiService {
     }
   }
 
-  async respondApproval(id: string, approved: boolean, authorizedBy: string = 'Operator'): Promise<any> {
+  async respondApproval(id: string, approvalId: string, decision: 'APPROVE' | 'REJECT', reason?: string): Promise<any> {
     try {
-      const res = await apiClient.post(`/missions/${id}/approval`, { approved, authorizedBy });
+      const res = await apiClient.post(`/missions/${id}/approval`, { approvalId, decision, reason });
       return res.data;
     } catch {
       return null;

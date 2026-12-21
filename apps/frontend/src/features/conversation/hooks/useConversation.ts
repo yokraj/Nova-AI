@@ -1,4 +1,5 @@
 import { useRef } from 'react';
+import { APP_CONFIG } from '@/config/app.config';
 import { useConversationState } from './useConversationState';
 import { ConversationMessage, AttachmentFile } from '../types/message';
 import { executeRealStreamingResponse } from '../services/realConversationEngine';
@@ -121,7 +122,7 @@ export function useConversation() {
     }
   };
 
-  const handleApproveAction = (msgId: string, approvalId: string) => {
+  const updateApprovalBlockStatus = (msgId: string, approvalId: string, status: 'approved' | 'rejected') => {
     convState.setConversations((prev) =>
       prev.map((c) => {
         if (c.id === convState.activeConversationId) {
@@ -137,7 +138,7 @@ export function useConversation() {
                         ...b,
                         approvalData: {
                           ...b.approvalData,
-                          status: 'approved',
+                          status,
                         },
                       };
                     }
@@ -154,37 +155,54 @@ export function useConversation() {
     );
   };
 
-  const handleRejectAction = (msgId: string, approvalId: string) => {
-    convState.setConversations((prev) =>
-      prev.map((c) => {
-        if (c.id === convState.activeConversationId) {
-          return {
-            ...c,
-            messages: c.messages.map((m) => {
-              if (m.id === msgId && m.blocks) {
-                return {
-                  ...m,
-                  blocks: m.blocks.map((b) => {
-                    if (b.type === 'approval' && b.approvalData && b.approvalData.id === approvalId) {
-                      return {
-                        ...b,
-                        approvalData: {
-                          ...b.approvalData,
-                          status: 'rejected',
-                        },
-                      };
-                    }
-                    return b;
-                  }),
-                };
-              }
-              return m;
-            }),
-          };
+  const handleApproveAction = async (msgId: string, approvalId: string) => {
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
+    if (!token || !approvalId) return;
+    try {
+      const res = await fetch(
+        `${APP_CONFIG.apiBaseUrl}/inference/approvals/${encodeURIComponent(approvalId)}/approve`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
         }
-        return c;
-      })
-    );
+      );
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      updateApprovalBlockStatus(msgId, approvalId, 'approved');
+      if (typeof window !== 'undefined' && typeof data?.approval_token === 'string' && data.approval_token) {
+        window.dispatchEvent(
+          new CustomEvent('nova:approval-token-issued', {
+            detail: { approvalId, approvalToken: data.approval_token, toolName: 'conversation' },
+          })
+        );
+      }
+    } catch {
+      // Fail closed: do not mutate local approval state when backend call fails
+    }
+  };
+
+  const handleRejectAction = async (msgId: string, approvalId: string) => {
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
+    if (!token || !approvalId) return;
+    try {
+      const res = await fetch(
+        `${APP_CONFIG.apiBaseUrl}/inference/approvals/${encodeURIComponent(approvalId)}/reject`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+      if (!res.ok) return;
+      updateApprovalBlockStatus(msgId, approvalId, 'rejected');
+    } catch {
+      // Fail closed: do not mutate local approval state when backend call fails
+    }
   };
 
   return {

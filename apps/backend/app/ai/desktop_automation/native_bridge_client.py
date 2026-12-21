@@ -6,10 +6,16 @@ Zero external dependencies (uses standard library urllib.request and json).
 """
 
 from typing import Any, Dict, List, Optional
+import hashlib
+import hmac
 import json
+import os
+import secrets
+import tempfile
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 import uuid
 import structlog
 
@@ -22,6 +28,49 @@ class NativeBridgeClient:
     def __init__(self, base_url: str = "http://127.0.0.1:3001", default_timeout: float = 8.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.default_timeout = default_timeout
+
+    def _mint_hmac_token(self, master_key: str, ttl_seconds: int = 3600) -> str:
+        """Mints a short-lived HMAC-SHA256 bearer token from the configured master key."""
+        exp_ms = str(int((time.time() + ttl_seconds) * 1000))
+        nonce = secrets.token_hex(16)
+        sig = hmac.new(master_key.encode("utf-8"), f"{exp_ms}.{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"v1.{exp_ms}.{nonce}.{sig}"
+
+    def _get_session_token(self) -> Optional[str]:
+        """Resolves a short-lived Native Bridge session token from local session file or master key."""
+        candidates = []
+        local_app_data = os.getenv("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(os.path.join(local_app_data, "Nova-AI", "bridge_session.json"))
+        candidates.append(os.path.join(tempfile.gettempdir(), "nova-ai-bridge-session.json"))
+
+        target_port = urllib.parse.urlparse(self.base_url).port
+        for path in candidates:
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if target_port and data.get("port") and int(data.get("port")) != int(target_port):
+                        continue
+                    expires_at = data.get("expiresAt")
+                    if isinstance(expires_at, str) and expires_at.strip():
+                        import datetime
+                        try:
+                            exp_dt = datetime.datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+                            if datetime.datetime.now(datetime.timezone.utc) >= exp_dt:
+                                continue
+                        except ValueError:
+                            pass
+                    tok = data.get("token")
+                    if isinstance(tok, str) and tok.strip():
+                        return tok.strip()
+                except Exception:
+                    continue
+
+        env_secret = os.getenv("NOVA_BRIDGE_SESSION_SECRET")
+        if env_secret and env_secret.strip():
+            return self._mint_hmac_token(env_secret.strip(), ttl_seconds=3600)
+        return None
 
     def check_health(self) -> Dict[str, Any]:
         """Queries GET /health endpoint to verify Native Bridge availability."""
@@ -60,12 +109,12 @@ class NativeBridgeClient:
         target: Optional[Dict[str, Any]] = None,
         parameters: Optional[Dict[str, Any]] = None,
         risk_level: str = "LOW",
-        is_approved: bool = True,
+        approval_token: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Executes native OS action via Native Bridge HTTP endpoint /api/v1/native-execute.
 
-        Validates payload, enforces timeouts, handles errors, and returns structured result.
+        Validates payload, enforces session authentication and timeouts, and returns structured result.
         """
         req_id = f"py-req-{uuid.uuid4().hex[:8]}"
 
@@ -79,8 +128,25 @@ class NativeBridgeClient:
                 "errorReason": "INVALID_REQUEST",
             }
 
+        session_token = self._get_session_token()
+        if not session_token:
+            return {
+                "requestId": req_id,
+                "status": "DENIED",
+                "verification": "VERIFICATION_FAILED",
+                "message": "Native Bridge session token unavailable. Ensure Nova Native Bridge is running.",
+                "errorReason": "MISSING_BRIDGE_SESSION",
+            }
+
         url = f"{self.base_url}/api/v1/native-execute"
         call_timeout = timeout if timeout is not None else self.default_timeout
+
+        auth_payload: Dict[str, Any] = {
+            "userId": "python-backend",
+            "riskLevel": risk_level,
+        }
+        if approval_token:
+            auth_payload["approvalToken"] = approval_token
 
         payload = {
             "requestId": req_id,
@@ -88,12 +154,7 @@ class NativeBridgeClient:
             "action": action,
             "target": target or {},
             "parameters": parameters or {},
-            "authorization": {
-                "userId": "python-backend",
-                "riskLevel": risk_level,
-                "isApproved": is_approved,
-                "sessionToken": "dev-token-python",
-            },
+            "authorization": auth_payload,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
 
@@ -102,7 +163,12 @@ class NativeBridgeClient:
             req = urllib.request.Request(
                 url,
                 data=data_bytes,
-                headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:5173"},
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": "http://127.0.0.1:5173",
+                    "Authorization": f"Bearer {session_token}",
+                    "X-Nova-Bridge-Token": session_token,
+                },
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=call_timeout) as resp:
@@ -127,6 +193,28 @@ class NativeBridgeClient:
                         "message": f"Native Bridge returned HTTP {resp.status}: {raw_body}",
                         "errorReason": f"HTTP_{resp.status}",
                     }
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8")
+            except Exception:
+                pass
+            if e.code in (401, 403):
+                logger.warning("Native Bridge rejected request with HTTP auth/policy status", status=e.code)
+                return {
+                    "requestId": req_id,
+                    "status": "DENIED",
+                    "verification": "VERIFICATION_FAILED",
+                    "message": err_body or f"Native Bridge rejected request (HTTP {e.code}).",
+                    "errorReason": "UNAUTHORIZED_BRIDGE_SESSION" if e.code == 401 else "DENIED",
+                }
+            return {
+                "requestId": req_id,
+                "status": "FAILED",
+                "verification": "VERIFICATION_FAILED",
+                "message": err_body or f"Native Bridge HTTP error {e.code}",
+                "errorReason": f"HTTP_{e.code}",
+            }
         except urllib.error.URLError as e:
             logger.warning("Native Bridge execution failed - server offline", error=str(e))
             return {

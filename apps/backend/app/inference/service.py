@@ -24,6 +24,7 @@ from app.intelligence.deterministic_tools import DeterministicCalculator
 from app.intelligence.response_validator import ResponseValidator
 from app.intelligence.document_resolver import DocumentContextResolver
 from app.intelligence.agent_execution_engine import AgentExecutionEngine, TaskIntent
+from app.security.secret_redactor import sanitize_and_bound_tool_output
 from app.inference.schemas import (
     ChatInferenceRequest,
     ChatInferenceResponse,
@@ -214,7 +215,10 @@ class InferenceService:
                 created_at=cast(Any, log_record.created_at),
                 is_deterministic=False,
                 verification=verification,
-                tool_calls=[inv.to_dict() for inv in dynamic_res.invocations] if dynamic_res.invocations else None,
+                tool_calls=[
+                    sanitize_and_bound_tool_output(inv.to_dict())
+                    for inv in dynamic_res.invocations
+                ] if dynamic_res.invocations else None,
                 rounds=dynamic_res.rounds,
             )
 
@@ -428,7 +432,20 @@ class StreamingService:
             for idx, line in enumerate(lines):
                 yield {"token_index": idx, "text": line + "\n", "is_final": False}
                 await asyncio.sleep(0.01)
-            yield {"token_index": len(lines), "text": "", "is_final": True}
+            yield {
+                "token_index": len(lines),
+                "text": "",
+                "is_final": True,
+                "execution_status": report.status,
+                "approval_ids": report.approval_ids,
+                "pending_approvals": report.pending_approvals,
+                "verification": {
+                    "execution_status": report.status,
+                    "verified": report.verified,
+                    "summary": report.verification_summary,
+                    "approval_ids": report.approval_ids,
+                },
+            }
             return
 
         # Check deterministic arithmetic shortcut

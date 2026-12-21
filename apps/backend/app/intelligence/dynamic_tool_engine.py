@@ -494,6 +494,10 @@ class DynamicToolEngine:
                         )
                         if not is_valid:
                             logger.warning("tool_approval_token_rejected", tool=tool_name, reason=val_msg)
+                            # Clear invalid/expired/consumed/wrong-user tokens so subsequent unrelated sensitive calls
+                            # trigger fresh PendingApprovalRecords instead of cascading token errors.
+                            if "issued for tool" not in val_msg:
+                                approval_token = None
                             inv_record = ToolInvocationRecord(
                                 call_id=call_id,
                                 round_index=round_idx,
@@ -548,6 +552,11 @@ class DynamicToolEngine:
                         verification_details="Interrupted by execution deadline.",
                     )
                     security_events.append(f"Tool '{tool_name}' timed out after {round(tool_timeout, 2)}s.")
+                finally:
+                    # Enforce single-use approval token lifecycle: clear after attempting a sensitive action
+                    # so subsequent sensitive tool calls trigger a new PendingApprovalRecord.
+                    if perm_level in (ToolPermissionLevel.SENSITIVE, ToolPermissionLevel.RESTRICTED):
+                        approval_token = None
 
                 inv_record = ToolInvocationRecord(
                     call_id=call_id,

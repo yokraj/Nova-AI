@@ -256,30 +256,19 @@ class SafeCodeValidator:
             }
 
     def execute_safely(self, code_str: str, timeout_seconds: float = 2.0) -> Dict[str, Any]:
-        """Executes Python code snippet in isolated sub-process with bounded timeout."""
+        """Disabled arbitrary Python -c subprocess execution under Phase 0.2 security policy."""
         val = self.validate_syntax(code_str)
         if not val["valid"]:
-            return {"success": False, "error": val["error"], "output": ""}
+            return {"success": False, "error": val["error"], "stdout": ""}
 
-        try:
-            res = subprocess.run(
-                [sys.executable, "-c", code_str],
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-            )
-            return {
-                "success": res.returncode == 0,
-                "stdout": res.stdout.strip(),
-                "stderr": res.stderr.strip(),
-                "returncode": res.returncode,
-            }
-        except subprocess.TimeoutExpired:
-            return {
-                "success": False,
-                "error": f"Execution timed out after {timeout_seconds}s limit",
-                "stdout": "",
-            }
-        except Exception as exc:
-            return {"success": False, "error": str(exc), "stdout": ""}
+        logger.warning("Blocked SafeCodeValidator.execute_safely arbitrary python -c execution")
+        return {
+            "success": False,
+            "error": (
+                "SECURITY BLOCK: Arbitrary Python '-c' execution in SafeCodeValidator.execute_safely "
+                "is disabled by Phase 0.2 security policy. Use AST validate_syntax or allowlisted CodeExecutor."
+            ),
+            "stdout": "",
+            "returncode": 126,
+        }
 

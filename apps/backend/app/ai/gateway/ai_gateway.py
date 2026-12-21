@@ -351,10 +351,16 @@ class AIGateway(IAIGateway):
         return res
 
     async def automation(self, request: Any, **kwargs: Any) -> Any:
-        """Orchestrates desktop automation requests."""
+        """Orchestrates desktop automation requests with server-managed approval."""
         from app.ai.automation.engine import LocalAutomationEngine
         engine = LocalAutomationEngine(gateway=self)
-        return await engine.execute(request)
+        kwargs.pop("is_approved", None)
+        kwargs.pop("approved", None)
+        return await engine.execute(
+            request,
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
 
     async def plan(self, request: Any, **kwargs: Any) -> Any:
         """Orchestrates natural language goal planning requests."""
@@ -448,23 +454,56 @@ class AIGateway(IAIGateway):
         return await engine.list_missions()
 
     async def request_approval(self, mission_id: str, action: str, parameters: Dict[str, Any], risk_level: str = "no_approval", reason: str = "", **kwargs: Any) -> Any:
-        """Submits an approval request to the safety engine."""
-        return await self._safety.check_action(mission_id, action, parameters)
+        """Creates a pending approval record in authoritative ServerApprovalManager (fail-closed)."""
+        from app.security.approval_manager import approval_manager
+        safe_params = dict(parameters or {})
+        safe_params.pop("is_approved", None)
+        safe_params.pop("approved", None)
+        pending = approval_manager.create_pending_approval(
+            tool_name=action,
+            arguments=safe_params,
+            action_description=reason or f"Mission '{mission_id}' action '{action}' requires explicit approval.",
+            user_id=kwargs.get("user_id"),
+        )
+        return {
+            "status": "gated",
+            "requires_approval": True,
+            "approval_id": pending.approval_id,
+            "tool_name": pending.tool_name,
+            "user_id": pending.user_id,
+        }
 
     async def approve(self, approval_id: str, **kwargs: Any) -> Any:
-        """Approves a pending request."""
-        return await self._safety.approve(approval_id)
+        """Approves a pending request in ServerApprovalManager with strict ownership enforcement."""
+        from app.security.approval_manager import approval_manager
+        ok, _msg = approval_manager.approve(
+            approval_id=approval_id,
+            user_id=kwargs.get("user_id"),
+            is_admin=bool(kwargs.get("is_admin", False)),
+        )
+        return ok
 
     async def reject(self, approval_id: str, **kwargs: Any) -> Any:
-        """Rejects a pending request."""
-        return await self._safety.reject(approval_id)
+        """Rejects a pending request in ServerApprovalManager with strict ownership enforcement."""
+        from app.security.approval_manager import approval_manager
+        ok, _msg = approval_manager.reject(
+            approval_id=approval_id,
+            user_id=kwargs.get("user_id"),
+            is_admin=bool(kwargs.get("is_admin", False)),
+        )
+        return ok
 
     async def pending_approvals(self, **kwargs: Any) -> Any:
-        """Lists pending approvals."""
-        return [item.model_dump() for item in self._safety.pending_approvals()]
+        """Lists pending approvals from ServerApprovalManager scoped to user or explicit admin."""
+        from app.security.approval_manager import approval_manager
+        pending = approval_manager.list_pending(
+            user_id=kwargs.get("user_id"),
+            include_all=bool(kwargs.get("include_all", False)),
+        )
+        return [rec.to_dict() for rec in pending]
 
     async def approval_history(self, **kwargs: Any) -> Any:
-        """Lists resolved approvals history."""
+        """Lists approval audit history without granting independent approval authority."""
         return [item.model_dump() for item in self._safety.approval_history()]
 
     async def _get_specialist(self, agent_id: str) -> Any:
@@ -622,12 +661,16 @@ class AIGateway(IAIGateway):
         """Executes a plugin capability safely."""
         from app.ai.plugins.plugin_engine import PluginEngine
         engine = PluginEngine(memory_engine=self.memory)
+        kwargs.pop("is_approved", None)
+        kwargs.pop("approved", None)
         res = await engine.execute_plugin(
             plugin_id=plugin_id,
             capability=capability,
             parameters=parameters,
             agent_id=kwargs.get("agent_id", "system"),
             mission_id=kwargs.get("mission_id"),
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
         )
         return res.model_dump(mode="json") if hasattr(res, "model_dump") else res
 
@@ -683,55 +726,85 @@ class AIGateway(IAIGateway):
     # ------------------------------------------------------------------
 
     async def open_application(self, app_name: str, **kwargs: Any) -> Any:
-        """Launches a desktop application by name or executable path."""
+        """Launches an allowlisted desktop application via server-approved runtime."""
         from app.ai.automation.automation_runtime import AutomationRuntime
         from app.ai.automation.models import ActionType, AutomationRequest
         runtime = AutomationRuntime()
+        kwargs.pop("is_approved", None)
+        kwargs.pop("approved", None)
         req = AutomationRequest(
             action_type=ActionType.DESKTOP,
             action_name="launch",
-            parameters={"app": app_name, **kwargs},
+            parameters={"app": app_name, **{k: v for k, v in kwargs.items() if k not in ("approval_token", "user_id")}},
         )
-        res = await runtime.execute_automation(req)
+        res = await runtime.execute_automation(
+            req,
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
         return res.model_dump(mode="json") if hasattr(res, "model_dump") else res
 
     async def control_browser(self, action: str, **kwargs: Any) -> Any:
-        """Controls browser navigation or window."""
+        """Controls browser navigation or window via server-approved runtime."""
         from app.ai.automation.automation_runtime import AutomationRuntime
         from app.ai.automation.models import ActionType, AutomationRequest
         runtime = AutomationRuntime()
+        kwargs.pop("is_approved", None)
+        kwargs.pop("approved", None)
         req = AutomationRequest(
             action_type=ActionType.BROWSER,
             action_name=action,
-            parameters=kwargs,
+            parameters={k: v for k, v in kwargs.items() if k not in ("approval_token", "user_id")},
         )
-        res = await runtime.execute_automation(req)
+        res = await runtime.execute_automation(
+            req,
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
         return res.model_dump(mode="json") if hasattr(res, "model_dump") else res
 
     async def desktop_action(self, action: str, parameters: Dict[str, Any], **kwargs: Any) -> Any:
-        """Performs arbitrary desktop automation action."""
+        """Performs desktop automation action via server-approved runtime."""
         from app.ai.automation.automation_runtime import AutomationRuntime
         from app.ai.automation.models import ActionType, AutomationRequest
         runtime = AutomationRuntime()
+        kwargs.pop("is_approved", None)
+        kwargs.pop("approved", None)
+        safe_params = {**parameters, **{k: v for k, v in kwargs.items() if k not in ("approval_token", "user_id")}}
+        safe_params.pop("is_approved", None)
+        safe_params.pop("approved", None)
         req = AutomationRequest(
             action_type=ActionType.DESKTOP,
             action_name=action,
-            parameters={**parameters, **kwargs},
+            parameters=safe_params,
         )
-        res = await runtime.execute_automation(req)
+        res = await runtime.execute_automation(
+            req,
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
         return res.model_dump(mode="json") if hasattr(res, "model_dump") else res
 
     async def browser_action(self, action: str, parameters: Dict[str, Any], **kwargs: Any) -> Any:
-        """Performs arbitrary browser automation action."""
+        """Performs browser automation action via server-approved runtime."""
         from app.ai.automation.automation_runtime import AutomationRuntime
         from app.ai.automation.models import ActionType, AutomationRequest
         runtime = AutomationRuntime()
+        kwargs.pop("is_approved", None)
+        kwargs.pop("approved", None)
+        safe_params = {**parameters, **{k: v for k, v in kwargs.items() if k not in ("approval_token", "user_id")}}
+        safe_params.pop("is_approved", None)
+        safe_params.pop("approved", None)
         req = AutomationRequest(
             action_type=ActionType.BROWSER,
             action_name=action,
-            parameters={**parameters, **kwargs},
+            parameters=safe_params,
         )
-        res = await runtime.execute_automation(req)
+        res = await runtime.execute_automation(
+            req,
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
         return res.model_dump(mode="json") if hasattr(res, "model_dump") else res
 
     async def automation_status(self, automation_id: str, **kwargs: Any) -> Any:
@@ -1748,70 +1821,106 @@ class AIGateway(IAIGateway):
     # ------------------------------------------------------------------
 
     async def launch_app(self, app_name: str, **kwargs: Any) -> Any:
-        """Launches application by name."""
+        """Launches application by name via ServerApprovalManager-gated desktop engine."""
         from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
         engine = UniversalDesktopAutomationEngine()
-        return await engine.launch_app(app_name)
+        return await engine.launch_app(
+            app_name,
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
 
     async def activate_window(self, title: str, **kwargs: Any) -> Any:
-        """Activates and brings target window to front."""
+        """Activates target window via ServerApprovalManager-gated desktop engine."""
         from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
         engine = UniversalDesktopAutomationEngine()
-        return await engine.activate_window(title)
+        return await engine.activate_window(
+            title,
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
 
     async def click_control(self, label: str, **kwargs: Any) -> Any:
-        """Semantic GUI click on target control using Accessibility/Vision."""
+        """Semantic GUI click via ServerApprovalManager-gated desktop engine."""
         from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
         engine = UniversalDesktopAutomationEngine()
-        return await engine.click_control(label, container_window=kwargs.get("container_window"))
+        return await engine.click_control(
+            label,
+            container_window=kwargs.get("container_window"),
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
 
     async def type_text(self, text: str, **kwargs: Any) -> Any:
-        """Types text into target input field or active window."""
+        """Types text via ServerApprovalManager-gated desktop engine."""
         from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
         engine = UniversalDesktopAutomationEngine()
-        return await engine.type_text(text, target_label=kwargs.get("target_label"))
+        return await engine.type_text(
+            text,
+            target_label=kwargs.get("target_label"),
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
 
     async def open_url(self, url: str, **kwargs: Any) -> Any:
-        """Opens web URL in target browser."""
+        """Opens web URL via ServerApprovalManager-gated desktop engine."""
         from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
         engine = UniversalDesktopAutomationEngine()
-        return await engine.open_url(url, browser=kwargs.get("browser", "chrome"))
+        return await engine.open_url(
+            url,
+            browser=kwargs.get("browser", "chrome"),
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
 
     async def fill_form(self, form_data: Dict[str, Any], **kwargs: Any) -> Any:
-        """Auto-fills web or desktop form fields."""
+        """Auto-fills form fields via ServerApprovalManager-gated desktop engine."""
         from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
         engine = UniversalDesktopAutomationEngine()
-        return await engine.fill_form(form_data)
+        return await engine.fill_form(
+            form_data,
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
 
     async def run_terminal_command(self, command: str, **kwargs: Any) -> Any:
-        """Runs command in specified terminal."""
-        from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
-        engine = UniversalDesktopAutomationEngine()
-        return await engine.run_terminal_command(command, shell=kwargs.get("shell", "powershell"))
+        """Disabled legacy terminal execution bypass in AIGateway under Phase 0.2 security policy."""
+        raise PermissionError(
+            "Security Policy: AIGateway.run_terminal_command legacy path is disabled; "
+            "use UnifiedToolRegistry / CodeExecutor with ServerApprovalManager."
+        )
 
     async def automate_office(self, file_path: str, action: str, **kwargs: Any) -> Any:
-        """Automates Excel report generation, Word doc, PowerPoint, or PDF."""
+        """Automates office documents via ServerApprovalManager-gated desktop engine."""
         from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
         engine = UniversalDesktopAutomationEngine()
+        kwargs.pop("is_approved", None)
+        kwargs.pop("approved", None)
         return await engine.automate_office(file_path, action, **kwargs)
 
     async def file_operation(self, op_type: str, source_path: str, **kwargs: Any) -> Any:
-        """Performs file CRUD, move, copy, compress, or encrypt operation."""
+        """Performs file operation via server-gated desktop engine."""
         from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
         engine = UniversalDesktopAutomationEngine()
+        kwargs.pop("is_approved", None)
+        kwargs.pop("approved", None)
         return await engine.file_operation(op_type, source_path, **kwargs)
 
     async def configure_setting(self, setting_name: str, value: Any, **kwargs: Any) -> Any:
-        """Configures Windows OS setting or service."""
-        from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
-        engine = UniversalDesktopAutomationEngine()
-        return await engine.configure_setting(setting_name, value)
+        """Disabled legacy OS configuration bypass in AIGateway under Phase 0.2 security policy."""
+        raise PermissionError(
+            "Security Policy: AIGateway.configure_setting legacy path is disabled."
+        )
 
     async def execute_goal_plan(self, goal_prompt: str, **kwargs: Any) -> Any:
-        """Compiles and executes high-level natural language goal plan."""
+        """Compiles and executes goal plan via ServerApprovalManager-gated desktop engine."""
         from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
         engine = UniversalDesktopAutomationEngine()
-        return await engine.execute_goal_plan(goal_prompt)
+        return await engine.execute_goal_plan(
+            goal_prompt,
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
 
     async def inspect_accessibility_tree(self, window_title: Optional[str] = None, **kwargs: Any) -> Any:
         """Returns UIA accessibility tree snapshot."""
@@ -1826,10 +1935,15 @@ class AIGateway(IAIGateway):
         return await engine.wait_for_condition(condition_type, target, timeout_sec=kwargs.get("timeout_sec", 10.0))
 
     async def run_browser_playwright(self, url: str, **kwargs: Any) -> Any:
-        """Runs Playwright browser automation task."""
+        """Runs Playwright browser automation via ServerApprovalManager-gated desktop engine."""
         from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
         engine = UniversalDesktopAutomationEngine()
-        return await engine.run_browser_playwright(url, headless=kwargs.get("headless", False))
+        return await engine.run_browser_playwright(
+            url,
+            headless=kwargs.get("headless", False),
+            approval_token=kwargs.get("approval_token"),
+            user_id=kwargs.get("user_id"),
+        )
 
     async def analyze_failure_logs(self, **kwargs: Any) -> Any:
         """Retrieves recorded failure analytics records."""

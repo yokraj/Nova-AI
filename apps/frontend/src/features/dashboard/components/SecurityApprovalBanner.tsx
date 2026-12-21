@@ -1,38 +1,103 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { ShieldAlert, Check, X, ShieldCheck } from 'lucide-react';
 import { cn } from '@/utils/cn';
+import { APP_CONFIG } from '@/config/app.config';
 import { SecurityApprovalRequest } from '../types';
 
-export const MOCK_SECURITY_REQUESTS: SecurityApprovalRequest[] = [
-  {
-    id: 'sec-01',
-    title: 'Deploy FastAPI Containerized Topology to Local Docker Host',
-    requesterAgent: 'DevOps & Release Manager Agent',
-    actionType: 'Admin Action',
-    riskLevel: 'medium',
-    timestamp: '2 mins ago',
-  },
-  {
-    id: 'sec-02',
-    title: 'Modify Registry Environment Variables for Production Build',
-    requesterAgent: 'Security Engineer Agent',
-    actionType: 'Sensitive Action',
-    riskLevel: 'high',
-    timestamp: '5 mins ago',
-  },
-];
-
-export const SecurityApprovalBanner: React.FC<{ className?: string }> = ({ className }) => {
-  const [requests, setRequests] = useState<SecurityApprovalRequest[]>(MOCK_SECURITY_REQUESTS);
+export const SecurityApprovalBanner: React.FC<{
+  className?: string;
+  onApprovalTokenIssued?: (payload: { approvalId: string; approvalToken: string; toolName: string }) => void;
+}> = ({ className, onApprovalTokenIssued }) => {
+  const [requests, setRequests] = useState<SecurityApprovalRequest[]>([]);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
 
-  const handleAction = (id: string, approved: boolean, title: string) => {
-    setRequests((prev) => prev.filter((r) => r.id !== id));
-    setActionFeedback(
-      approved
-        ? `[Security Gate] Action Approved: '${title}'`
-        : `[Security Gate] Action Rejected & Blocked: '${title}'`
-    );
+  const loadPendingApprovals = useCallback(async () => {
+    try {
+      const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
+      if (!token) {
+        setRequests([]);
+        return;
+      }
+      const res = await fetch(`${APP_CONFIG.apiBaseUrl}/inference/approvals/pending`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        setRequests([]);
+        return;
+      }
+      const data = await res.json();
+      if (!Array.isArray(data)) {
+        setRequests([]);
+        return;
+      }
+      setRequests(
+        data.map((item: any) => ({
+          id: String(item.approval_id || ''),
+          title: String(item.action_description || item.tool_name || 'Sensitive Action'),
+          requesterAgent: String(item.tool_name || 'Agent Tool'),
+          actionType: 'Sensitive Action',
+          riskLevel: 'high',
+          timestamp: item.created_at ? new Date(Number(item.created_at) * 1000).toLocaleTimeString() : 'Pending',
+        }))
+      );
+    } catch {
+      setRequests([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadPendingApprovals();
+    const interval = setInterval(loadPendingApprovals, 5000);
+    return () => clearInterval(interval);
+  }, [loadPendingApprovals]);
+
+  const handleAction = async (id: string, approved: boolean, title: string, toolName: string) => {
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
+    if (!token) {
+      setActionFeedback('[Security Gate] Authentication required to approve or reject actions.');
+      return;
+    }
+    try {
+      const actionPath = approved ? 'approve' : 'reject';
+      const res = await fetch(
+        `${APP_CONFIG.apiBaseUrl}/inference/approvals/${encodeURIComponent(id)}/${actionPath}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        setActionFeedback(`[Security Gate] Request failed: ${errBody || res.statusText}`);
+        return;
+      }
+      const resData = await res.json().catch(() => ({}));
+      const approvalToken = typeof resData?.approval_token === 'string' ? resData.approval_token : '';
+
+      if (approved && approvalToken) {
+        onApprovalTokenIssued?.({ approvalId: id, approvalToken, toolName });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('nova:approval-token-issued', {
+              detail: { approvalId: id, approvalToken, toolName },
+            })
+          );
+        }
+      }
+
+      setRequests((prev) => prev.filter((r) => r.id !== id));
+      setActionFeedback(
+        approved
+          ? `[Security Gate] Approval Granted (${id}). Single-use resumption token issued for '${title}'.`
+          : `[Security Gate] Action Rejected (${id}): '${title}'`
+      );
+    } catch (err: any) {
+      setActionFeedback(`[Security Gate] Error updating approval ${id}: ${err?.message || 'Network error'}`);
+    }
   };
 
   if (requests.length === 0 && !actionFeedback) {
@@ -84,14 +149,14 @@ export const SecurityApprovalBanner: React.FC<{ className?: string }> = ({ class
 
               <div className="flex items-center space-x-2">
                 <button
-                  onClick={() => handleAction(req.id, true, req.title)}
+                  onClick={() => handleAction(req.id, true, req.title, req.requesterAgent)}
                   className="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 font-bold flex items-center space-x-1 transition-all cursor-pointer"
                 >
                   <Check className="w-3.5 h-3.5" />
                   <span>Approve</span>
                 </button>
                 <button
-                  onClick={() => handleAction(req.id, false, req.title)}
+                  onClick={() => handleAction(req.id, false, req.title, req.requesterAgent)}
                   className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 font-bold flex items-center space-x-1 transition-all cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />

@@ -5,6 +5,7 @@ Enforces zero-cloud execution, local availability checking, and strict validatio
 """
 
 from typing import Optional, Dict, Any
+import asyncio
 import os
 import sys
 import json
@@ -117,7 +118,8 @@ class LocalSTTEngine(ISpeechRecognizer):
             ]
             if target_lang:
                 cmd.extend(["--language", target_lang])
-            proc = subprocess.run(
+            proc = await asyncio.to_thread(
+                subprocess.run,
                 cmd,
                 capture_output=True,
                 text=True,

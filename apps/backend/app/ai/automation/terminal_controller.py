@@ -2,7 +2,6 @@
 """
 
 import structlog
-import subprocess
 import os
 from typing import Optional, Dict, Any
 
@@ -20,46 +19,20 @@ class TerminalController(ITerminalController):
         self._active_cwd: str = os.getcwd()
 
     def launch_terminal(self) -> None:
-        """Triggers system command shell window focus."""
-        logger.info("Launching target OS terminal prompt window")
-        is_mock = getattr(self.provider, "is_mock", True)
-        if not is_mock:
-            try:
-                subprocess.Popen("start powershell", shell=True)
-            except Exception:
-                try:
-                    subprocess.Popen("start cmd", shell=True)
-                except Exception as err:
-                    logger.warning("Failed to spawn shell console window", error=str(err))
+        """Disabled legacy direct terminal spawning under Phase 0.2 security policy."""
+        logger.warning("Blocked legacy automation TerminalController.launch_terminal call")
+        raise PermissionError(
+            "Security Policy: Direct terminal spawning via legacy TerminalController is disabled. "
+            "Use allowlisted UnifiedToolRegistry/CodeExecutor operations."
+        )
 
     def execute_command(self, command: str, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> str:
-        """Executes terminal commands shell string synchronously."""
-        target_cwd = cwd or self._active_cwd
-        logger.info("Executing terminal command", command=command, cwd=target_cwd)
-        is_mock = getattr(self.provider, "is_mock", True)
-        
-        if not is_mock:
-            try:
-                res = subprocess.run(
-                    command,
-                    shell=True,
-                    cwd=target_cwd,
-                    env={**os.environ, **(env or {})},
-                    capture_output=True,
-                    text=True,
-                    timeout=30.0
-                )
-                self._last_stdout = res.stdout
-                self._last_stderr = res.stderr
-                return res.stdout
-            except Exception as err:
-                self._last_stderr = str(err)
-                logger.error("Shell command execution threw error", error=str(err))
-                return f"Error executing shell command: {str(err)}"
-
-        self._last_stdout = f"Mock execution output for terminal instruction: {command}"
-        self._last_stderr = ""
-        return self._last_stdout
+        """Disabled legacy shell=True execution under Phase 0.2 security policy."""
+        logger.warning("Blocked legacy automation TerminalController.execute_command call", command=command)
+        raise PermissionError(
+            "Security Policy: Legacy TerminalController.execute_command (shell=True) is disabled. "
+            "Route validated commands through CodeExecutor."
+        )
 
     def capture_output(self) -> str:
         """Returns buffered stdout text from last execution."""

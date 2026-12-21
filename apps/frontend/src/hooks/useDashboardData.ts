@@ -157,14 +157,23 @@ export function useDashboardData() {
     return false;
   }, []);
 
-  const approveMission = useCallback(async (missionId: string): Promise<boolean> => {
-    const res = await dashboardApiService.approveMission(missionId);
+  const approveMission = useCallback(async (missionId: string, approvalId?: string): Promise<boolean> => {
+    const res = await dashboardApiService.approveMission(missionId, approvalId);
     if (res.success) {
+      const serverStatus = String(res.missionStatus || '').toUpperCase();
+      const mappedStatus =
+        serverStatus === 'COMPLETED'
+          ? 'completed'
+          : serverStatus === 'EXECUTING' || serverStatus === 'RUNNING'
+            ? 'running'
+            : serverStatus === 'FAILED' || serverStatus === 'BLOCKED'
+              ? 'failed'
+              : 'paused';
       setData((prev) => {
         if (!prev) return prev;
         return {
           ...prev,
-          missions: prev.missions.map((m) => (m.id === missionId ? { ...m, status: 'running' } : m)),
+          missions: prev.missions.map((m) => (m.id === missionId ? { ...m, status: mappedStatus } : m)),
         };
       });
       return true;

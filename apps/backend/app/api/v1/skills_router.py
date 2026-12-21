@@ -10,8 +10,11 @@ from sqlalchemy import select, or_
 
 from app.database.session import get_db
 from app.database.models.skill_model import SkillModel, SkillVersionModel
+from app.identity.infrastructure.rbac import PermissionChecker
 
 router = APIRouter(prefix="/skills", tags=["skills"])
+require_platform_read = Depends(PermissionChecker("platform:read"))
+require_platform_write = Depends(PermissionChecker("platform:write"))
 
 
 # Pydantic Schemas
@@ -112,7 +115,7 @@ def format_skill(skill: SkillModel) -> dict:
     }
 
 
-@router.post("", response_model=dict, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=dict, status_code=status.HTTP_201_CREATED, dependencies=[require_platform_write])
 async def create_skill(
     payload: SkillCreateSchema,
     db: AsyncSession = Depends(get_db)
@@ -156,7 +159,7 @@ async def create_skill(
     return format_skill(skill)
 
 
-@router.get("", response_model=List[dict])
+@router.get("", response_model=List[dict], dependencies=[require_platform_read])
 async def list_skills(
     query: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
@@ -177,7 +180,7 @@ async def list_skills(
     return [format_skill(s) for s in skills]
 
 
-@router.get("/{skill_id}", response_model=dict)
+@router.get("/{skill_id}", response_model=dict, dependencies=[require_platform_read])
 async def get_skill(skill_id: str, db: AsyncSession = Depends(get_db)):
     try:
         u_id = uuid.UUID(skill_id)
@@ -193,7 +196,7 @@ async def get_skill(skill_id: str, db: AsyncSession = Depends(get_db)):
     return format_skill(skill)
 
 
-@router.put("/{skill_id}", response_model=dict)
+@router.put("/{skill_id}", response_model=dict, dependencies=[require_platform_write])
 async def update_skill(
     skill_id: str,
     payload: SkillUpdateSchema,
@@ -228,7 +231,7 @@ async def update_skill(
     return format_skill(skill)
 
 
-@router.delete("/{skill_id}", status_code=status.HTTP_200_OK)
+@router.delete("/{skill_id}", status_code=status.HTTP_200_OK, dependencies=[require_platform_write])
 async def delete_skill(skill_id: str, db: AsyncSession = Depends(get_db)):
     try:
         u_id = uuid.UUID(skill_id)

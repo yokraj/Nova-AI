@@ -5,7 +5,7 @@ and checks role rights using FastAPI path dependencies.
 """
 
 from typing import Dict, Optional, Set
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError
 
@@ -83,11 +83,13 @@ ROLE_PERMISSIONS: Dict[str, Set[str]] = {
 
 
 async def get_current_user_claims(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
 ) -> dict:
     """Decodes access token credentials and validates user session claims.
 
     Args:
+        request: FastAPI Request object for loopback verification in local dev mode.
         credentials: The HTTPAuthorizationCredentials bearer token.
 
     Returns:
@@ -113,10 +115,11 @@ async def get_current_user_claims(
                 detail=f"Could not validate credentials: {str(error)}",
             )
 
-    # In development mode, allow unauthenticated local dev requests with default admin role
+    # In local DEBUG mode only, allow loopback-only requests as unprivileged 'user' (never 'admin').
     from app.core.config import settings
-    if settings.DEBUG:
-        return {"user_id": "00000000-0000-0000-0000-000000000001", "role": "admin"}
+    client_host = request.client.host if request.client else None
+    if settings.DEBUG and client_host in ("127.0.0.1", "::1", "localhost", "testclient"):
+        return {"user_id": "00000000-0000-0000-0000-000000000001", "role": "user"}
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,

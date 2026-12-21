@@ -11,7 +11,7 @@ export interface NativeBridgeAuthorization {
   userId: string;
   sessionToken: string;
   riskLevel: 'SAFE' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
-  isApproved: boolean;
+  approvalToken?: string;
 }
 
 export interface NativeBridgeTarget {

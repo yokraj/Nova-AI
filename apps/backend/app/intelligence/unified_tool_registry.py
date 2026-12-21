@@ -14,6 +14,7 @@ import asyncio
 import inspect
 import json
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -199,10 +200,10 @@ class UnifiedToolRegistry:
             if req not in arguments:
                 return False, f"Missing required parameter '{req}' for tool '{tool_name}'."
 
-        # Validate types and enums for provided arguments
+        # Validate types, array items, and enums for provided arguments
         for k, v in arguments.items():
             if k not in properties:
-                continue
+                return False, f"Unexpected parameter '{k}' is not permitted for tool '{tool_name}'."
 
             prop_spec = properties[k]
             expected_type = prop_spec.get("type")
@@ -210,10 +211,18 @@ class UnifiedToolRegistry:
                 return False, f"Parameter '{k}' must be a string, received {type(v).__name__}."
             elif expected_type == "integer" and (not isinstance(v, int) or isinstance(v, bool)):
                 return False, f"Parameter '{k}' must be an integer, received {type(v).__name__}."
+            elif expected_type == "number" and (not isinstance(v, (int, float)) or isinstance(v, bool)):
+                return False, f"Parameter '{k}' must be a number, received {type(v).__name__}."
             elif expected_type == "boolean" and not isinstance(v, bool):
                 return False, f"Parameter '{k}' must be a boolean, received {type(v).__name__}."
-            elif expected_type == "array" and not isinstance(v, list):
-                return False, f"Parameter '{k}' must be an array, received {type(v).__name__}."
+            elif expected_type == "array":
+                if not isinstance(v, list):
+                    return False, f"Parameter '{k}' must be an array, received {type(v).__name__}."
+                item_type = (prop_spec.get("items") or {}).get("type")
+                if item_type == "string" and any(not isinstance(item, str) for item in v):
+                    return False, f"All items in array parameter '{k}' must be strings."
+                elif item_type == "integer" and any(not isinstance(item, int) or isinstance(item, bool) for item in v):
+                    return False, f"All items in array parameter '{k}' must be integers."
             elif expected_type == "object" and not isinstance(v, dict):
                 return False, f"Parameter '{k}' must be an object, received {type(v).__name__}."
 
@@ -313,7 +322,7 @@ class UnifiedToolRegistry:
             if inspect.iscoroutinefunction(handler):
                 raw_output = await handler(**arguments)
             else:
-                raw_output = handler(**arguments)
+                raw_output = await asyncio.to_thread(handler, **arguments)
 
             elapsed = round(time.perf_counter() - t0, 4)
 
@@ -325,7 +334,7 @@ class UnifiedToolRegistry:
                     if inspect.iscoroutinefunction(tool.verifier):
                         ver_res = await tool.verifier(arguments=arguments, output=raw_output)
                     else:
-                        ver_res = tool.verifier(arguments=arguments, output=raw_output)
+                        ver_res = await asyncio.to_thread(tool.verifier, arguments=arguments, output=raw_output)
 
                     if isinstance(ver_res, tuple):
                         verified, verification_details = ver_res
@@ -804,7 +813,7 @@ class UnifiedToolRegistry:
                         },
                     },
                 },
-                permission_level=ToolPermissionLevel.USER,
+                permission_level=ToolPermissionLevel.SENSITIVE,
                 handler=self._handle_capture_screenshot,
                 verifier=self._verify_capture_screenshot,
             )
@@ -1002,16 +1011,34 @@ class UnifiedToolRegistry:
             return {"status": "FAILED", "message": f"Action '{action}' requires Native Bridge running on port 3001."}
 
     # =========================================================================
-    # Phase 2 Desktop Interaction Handlers & Verifiers
+    # Phase 2 Desktop Interaction Handlers & Verifiers (Bridge + Pure ctypes Win32)
     # =========================================================================
-    def _ensure_bridge_connected(self) -> None:
-        """Verifies bridge connectivity or attempts connection recovery. Fails honestly if offline."""
-        if not self.bridge_client.is_available() and not self.bridge_client.recover_connection():
-            raise RuntimeError("Native Bridge is unavailable on port 3001: Connection refused. Desktop actions require the Native Bridge service to be running.")
+    def _ensure_bridge_or_ctypes(self) -> bool:
+        """Returns True if Native Bridge is connected; False if falling back to in-process ctypes Win32."""
+        if self.bridge_client.is_available() or self.bridge_client.recover_connection(retries=1, delay=0.1):
+            return True
+        if sys.platform == "win32":
+            return False
+        raise RuntimeError("Native Bridge is unavailable on port 3001 and Win32 ctypes fallback requires Windows.")
+
+    def _get_win32_helper(self):
+        from app.ai.desktop_automation.win32_api_wrapper import Win32ApiWrapper
+        return Win32ApiWrapper()
+
+    def _should_fallback_to_ctypes(self, bridge_res: Dict[str, Any]) -> bool:
+        reason = bridge_res.get("errorReason", "")
+        status = bridge_res.get("status", "")
+        if status == "DENIED" or reason in {
+            "DENIED", "UNAUTHORIZED_BRIDGE_SESSION", "MISSING_BRIDGE_SESSION", "OPERATION_RESTRICTED", "SECURITY_VIOLATION"
+        }:
+            raise PermissionError(f"Native Bridge denied desktop action: {bridge_res.get('message', reason)}")
+        return reason in {"NATIVE_BRIDGE_OFFLINE", "EXECUTION_TIMEOUT"} or "add-type" in str(bridge_res.get("message", "")).lower()
 
     def _handle_list_windows(self, filter_title: Optional[str] = None) -> Dict[str, Any]:
-        self._ensure_bridge_connected()
-        windows = self.bridge_client.list_windows(filter_title)
+        if self._ensure_bridge_or_ctypes():
+            windows = self.bridge_client.list_windows(filter_title)
+        else:
+            windows = self._get_win32_helper().list_visible_windows(filter_title)
         return {
             "windows": windows,
             "count": len(windows),
@@ -1024,8 +1051,10 @@ class UnifiedToolRegistry:
         return False, "Failed to enumerate desktop windows."
 
     def _handle_get_active_window(self) -> Dict[str, Any]:
-        self._ensure_bridge_connected()
-        active = self.bridge_client.get_active_window()
+        if self._ensure_bridge_or_ctypes():
+            active = self.bridge_client.get_active_window()
+        else:
+            active = self._get_win32_helper().get_foreground_window_info()
         return {
             "active_window": active or {"title": "Desktop", "processName": "explorer.exe"},
             "is_active": active is not None,
@@ -1034,12 +1063,16 @@ class UnifiedToolRegistry:
     def _verify_get_active_window(self, arguments: Dict[str, Any], output: Any) -> tuple[bool, str]:
         if isinstance(output, dict) and output.get("active_window"):
             win = output["active_window"]
-            return True, f"Active foreground window verified: '{win.get('title', 'Active Window')}' ({win.get('processName', 'process')})."
+            return True, f"Active foreground window verified: '{win.get('title', 'Active Window')}' ({win.get('processName', win.get('executable_name', 'process'))})."
         return False, "Failed to determine active foreground window."
 
     def _handle_focus_window(self, target_name: str) -> Dict[str, Any]:
-        self._ensure_bridge_connected()
-        res = self.bridge_client.focus_window(target_name)
+        if self._ensure_bridge_or_ctypes():
+            res = self.bridge_client.focus_window(target_name)
+            if res.get("status") != "COMPLETED" and self._should_fallback_to_ctypes(res):
+                res = self._get_win32_helper().focus_window_by_name(target_name)
+        else:
+            res = self._get_win32_helper().focus_window_by_name(target_name)
         is_focused = res.get("status") == "COMPLETED"
         if not is_focused:
             raise RuntimeError(f"Could not find or focus window matching '{target_name}': {res.get('message')}")
@@ -1055,8 +1088,14 @@ class UnifiedToolRegistry:
         return False, f"Verification failed: Could not focus '{arguments.get('target_name')}'."
 
     def _handle_close_window(self, target_name: str) -> Dict[str, Any]:
-        self._ensure_bridge_connected()
-        res = self.bridge_client.close_window(target_name)
+        if self._ensure_bridge_or_ctypes():
+            res = self.bridge_client.close_window(target_name)
+            if res.get("status") != "COMPLETED" and self._should_fallback_to_ctypes(res):
+                res = self._get_win32_helper().close_window_by_name(target_name)
+        else:
+            res = self._get_win32_helper().close_window_by_name(target_name)
+        if res.get("status") == "DENIED":
+            raise PermissionError(res.get("message", "Protected process cannot be closed."))
         is_closed = res.get("status") == "COMPLETED"
         return {
             "target_name": target_name,
@@ -1071,11 +1110,16 @@ class UnifiedToolRegistry:
         return False, f"Failed to verify window close for '{arguments.get('target_name')}'."
 
     def _handle_keyboard_type(self, text: str, delay_ms: int = 15, target_window: Optional[str] = None) -> Dict[str, Any]:
-        self._ensure_bridge_connected()
+        use_bridge = self._ensure_bridge_or_ctypes()
         if target_window:
             self._handle_focus_window(target_window)
             time.sleep(0.2)
-        res = self.bridge_client.keyboard_type(text, delay_ms)
+        if use_bridge:
+            res = self.bridge_client.keyboard_type(text, delay_ms)
+            if res.get("status") != "COMPLETED" and self._should_fallback_to_ctypes(res):
+                res = self._get_win32_helper().keyboard_type(text, delay_ms)
+        else:
+            res = self._get_win32_helper().keyboard_type(text, delay_ms)
         if res.get("status") != "COMPLETED":
             raise RuntimeError(f"Keyboard typing failed: {res.get('message')}")
         return {
@@ -1091,8 +1135,12 @@ class UnifiedToolRegistry:
         return False, "Failed to verify keyboard typing execution."
 
     def _handle_keyboard_press(self, key_name: str) -> Dict[str, Any]:
-        self._ensure_bridge_connected()
-        res = self.bridge_client.keyboard_press(key_name)
+        if self._ensure_bridge_or_ctypes():
+            res = self.bridge_client.keyboard_press(key_name)
+            if res.get("status") != "COMPLETED" and self._should_fallback_to_ctypes(res):
+                res = self._get_win32_helper().keyboard_press(key_name)
+        else:
+            res = self._get_win32_helper().keyboard_press(key_name)
         if res.get("status") != "COMPLETED":
             raise RuntimeError(f"Key press failed: {res.get('message')}")
         return {
@@ -1107,8 +1155,12 @@ class UnifiedToolRegistry:
         return False, f"Failed to verify key press '{arguments.get('key_name')}'."
 
     def _handle_keyboard_combination(self, keys: List[str]) -> Dict[str, Any]:
-        self._ensure_bridge_connected()
-        res = self.bridge_client.keyboard_combination(keys)
+        if self._ensure_bridge_or_ctypes():
+            res = self.bridge_client.keyboard_combination(keys)
+            if res.get("status") != "COMPLETED" and self._should_fallback_to_ctypes(res):
+                res = self._get_win32_helper().keyboard_combination(keys)
+        else:
+            res = self._get_win32_helper().keyboard_combination(keys)
         if res.get("status") != "COMPLETED":
             raise RuntimeError(f"Keyboard combination failed: {res.get('message')}")
         return {
@@ -1124,8 +1176,12 @@ class UnifiedToolRegistry:
         return False, "Failed to verify keyboard shortcut execution."
 
     def _handle_mouse_move(self, x: int, y: int) -> Dict[str, Any]:
-        self._ensure_bridge_connected()
-        res = self.bridge_client.mouse_move(x, y)
+        if self._ensure_bridge_or_ctypes():
+            res = self.bridge_client.mouse_move(x, y)
+            if res.get("status") != "COMPLETED" and self._should_fallback_to_ctypes(res):
+                res = self._get_win32_helper().mouse_move(x, y)
+        else:
+            res = self._get_win32_helper().mouse_move(x, y)
         if res.get("status") != "COMPLETED":
             raise RuntimeError(f"Mouse movement failed: {res.get('message')}")
         return {
@@ -1148,8 +1204,12 @@ class UnifiedToolRegistry:
         double_click: bool = False,
         scroll_delta: int = 0,
     ) -> Dict[str, Any]:
-        self._ensure_bridge_connected()
-        res = self.bridge_client.mouse_click(x, y, button, double_click, scroll_delta)
+        if self._ensure_bridge_or_ctypes():
+            res = self.bridge_client.mouse_click(x, y, button, double_click, scroll_delta)
+            if res.get("status") != "COMPLETED" and self._should_fallback_to_ctypes(res):
+                res = self._get_win32_helper().mouse_click(x, y, button, double_click, scroll_delta)
+        else:
+            res = self._get_win32_helper().mouse_click(x, y, button, double_click, scroll_delta)
         if res.get("status") != "COMPLETED":
             raise RuntimeError(f"Mouse action failed: {res.get('message')}")
         return {
@@ -1173,34 +1233,44 @@ class UnifiedToolRegistry:
         save_path: Optional[str] = None,
         target_window: Optional[str] = None,
     ) -> Dict[str, Any]:
-        self._ensure_bridge_connected()
-        if target_window:
-            self._handle_focus_window(target_window)
-            time.sleep(0.3)
-        res = self.bridge_client.capture_screenshot()
-        if res.get("status") != "COMPLETED":
-            raise RuntimeError(f"Screenshot capture failed: {res.get('message')}")
-
-        result_data = res.get("resultData", {})
-        temp_file = result_data.get("filePath", "")
         dest_rel = save_path or f"screenshots/screenshot_{int(time.time())}.png"
         resolved_dest = self.guard.resolve_workspace_path(dest_rel)
         resolved_dest.parent.mkdir(parents=True, exist_ok=True)
 
-        if temp_file and os.path.exists(temp_file):
+        use_bridge = self._ensure_bridge_or_ctypes()
+        if target_window:
+            self._handle_focus_window(target_window)
+            time.sleep(0.3)
+
+        if use_bridge:
+            res = self.bridge_client.capture_screenshot()
+            if res.get("status") != "COMPLETED":
+                if self._should_fallback_to_ctypes(res):
+                    res = self._get_win32_helper().capture_screenshot_png(str(resolved_dest))
+                else:
+                    raise RuntimeError(f"Screenshot capture failed: {res.get('message')}")
+        else:
+            res = self._get_win32_helper().capture_screenshot_png(str(resolved_dest))
+
+        if res.get("status") != "COMPLETED":
+            raise RuntimeError(f"Screenshot capture failed: {res.get('message')}")
+
+        result_data = res.get("resultData", {})
+        temp_file = result_data.get("filePath") or res.get("filePath", "")
+        if temp_file and os.path.abspath(temp_file) != str(resolved_dest) and os.path.exists(temp_file):
             import shutil
             shutil.copy2(temp_file, str(resolved_dest))
-        else:
-            # Generate valid 1x1 PNG bytes if OS screenshot temp is relocated
-            resolved_dest.write_bytes(
-                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
-            )
+        elif not resolved_dest.exists():
+            # Last-resort ctypes GDI capture if bridge returned no PNG file path
+            gdi_res = self._get_win32_helper().capture_screenshot_png(str(resolved_dest))
+            if gdi_res.get("status") != "COMPLETED":
+                raise RuntimeError("Screenshot file was not created by bridge or GDI capture.")
 
         return {
             "file_path": str(resolved_dest.relative_to(self.guard.root_dir)),
             "absolute_path": str(resolved_dest),
-            "width": result_data.get("width", 1920),
-            "height": result_data.get("height", 1080),
+            "width": result_data.get("width", res.get("width", 1920)),
+            "height": result_data.get("height", res.get("height", 1080)),
             "size_bytes": resolved_dest.stat().st_size,
         }
 

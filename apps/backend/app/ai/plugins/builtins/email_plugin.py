@@ -1,5 +1,6 @@
 """Email Plugin providing sending, inbox reading, and email searching."""
 
+from app.ai.desktop_automation.security_engine import SecurityEngine
 from app.ai.plugins.models import PermissionType, RiskLevel
 from app.ai.plugins.sdk.context import PluginContext
 from app.ai.plugins.sdk.decorators import capability, nova_plugin
@@ -16,6 +17,10 @@ from app.ai.plugins.sdk.responses import PluginResult
 class EmailPlugin(BasePlugin):
     """Reference implementation of Email Plugin."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._security = SecurityEngine()
+
     @capability(
         name="send_email",
         description="Send an email to a recipient",
@@ -25,6 +30,13 @@ class EmailPlugin(BasePlugin):
     async def send_email(self, context: PluginContext) -> PluginResult:
         to = context.parameters.get("to", "recipient@example.com")
         subject = context.parameters.get("subject", "Nova AI Report")
+        self._security.enforce_security_check(
+            action_name="email.send_email",
+            approval_token=context.approval_token,
+            arguments={"to": to, "subject": subject},
+            user_id=context.user_id,
+            require_approval=True,
+        )
         return PluginResult.ok(data={"status": "sent", "to": to, "subject": subject})
 
     @capability(

@@ -159,14 +159,20 @@ class BaseApplicationAdapter(IApplicationAdapter):
             last_observed_at=time.time(),
         )
 
-    async def execute(self, action: AutomationAction) -> AutomationResult:
+    async def execute(
+        self,
+        action: AutomationAction,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> AutomationResult:
         """Execute an action through security permission guards and real automation infrastructure."""
         logger.info("Executing application action", app_name=self.app_name, action_type=action.action_type)
 
-        # 1. Security Check FIRST: Enforce approval & security bounds before execution logic
-        self.security_engine.enforce_security_check(action.action_type)
+        action_params = dict(action.parameters or {})
+        token = approval_token or action_params.get("approval_token")
+        effective_user = user_id or action_params.get("user_id")
 
-        # 2. Check if action type is supported by real execution infrastructure
+        # 1. Check if action type is supported by real execution infrastructure
         if not self.can_handle_action(action):
             logger.warning("Unsupported application action requested", app_name=self.app_name, action_type=action.action_type)
             return AutomationResult(
@@ -179,16 +185,20 @@ class BaseApplicationAdapter(IApplicationAdapter):
 
         action_type = action.action_type.lower()
 
-        # 3. Instantiate real engine if needed
+        # 2. Instantiate real engine if needed
         if self.engine is None:
             from app.ai.desktop_automation.engine import UniversalDesktopAutomationEngine
             self.engine = UniversalDesktopAutomationEngine()
 
-        # 4. Dispatch to real automation engine based on action_type
+        # 3. Dispatch to ServerApprovalManager-gated automation engine based on action_type
         start_time = time.time()
         try:
             if action_type == "launch":
-                app_info = await self.engine.launch_app(self.app_name)
+                app_info = await self.engine.launch_app(
+                    self.app_name,
+                    approval_token=token,
+                    user_id=effective_user,
+                )
                 return AutomationResult(
                     action_id=action.action_id,
                     success=app_info.is_running,
@@ -196,7 +206,11 @@ class BaseApplicationAdapter(IApplicationAdapter):
                     duration_sec=time.time() - start_time,
                 )
             elif action_type == "activate_window":
-                win_info = await self.engine.activate_window(action.target_label or self.app_name)
+                win_info = await self.engine.activate_window(
+                    action.target_label or self.app_name,
+                    approval_token=token,
+                    user_id=effective_user,
+                )
                 return AutomationResult(
                     action_id=action.action_id,
                     success=win_info.is_active,
@@ -204,7 +218,12 @@ class BaseApplicationAdapter(IApplicationAdapter):
                     duration_sec=time.time() - start_time,
                 )
             elif action_type == "click":
-                res = await self.engine.click_control(action.target_label, container_window=self.app_name)
+                res = await self.engine.click_control(
+                    action.target_label,
+                    container_window=self.app_name,
+                    approval_token=token,
+                    user_id=effective_user,
+                )
                 return AutomationResult(
                     action_id=action.action_id,
                     success=res.success,
@@ -214,7 +233,11 @@ class BaseApplicationAdapter(IApplicationAdapter):
                 )
             elif action_type in ("type_text", "type"):
                 text_to_type = action.value if isinstance(action.value, str) else str(action.value or action.target_label)
-                res = await self.engine.type_text(text_to_type)
+                res = await self.engine.type_text(
+                    text_to_type,
+                    approval_token=token,
+                    user_id=effective_user,
+                )
                 return AutomationResult(
                     action_id=action.action_id,
                     success=res.success,
@@ -224,6 +247,13 @@ class BaseApplicationAdapter(IApplicationAdapter):
                 )
             elif action_type in ("hotkey", "shortcut"):
                 shortcut_keys = self.profile.control_map.get(action.target_label, action.target_label)
+                self.security_engine.enforce_security_check(
+                    "keyboard_combination",
+                    approval_token=token,
+                    arguments={"keys": shortcut_keys.split("+")},
+                    user_id=effective_user,
+                    require_approval=True,
+                )
                 res = await self.engine.keyboard_controller.hotkey(shortcut_keys.split("+")) if hasattr(self.engine, "keyboard_controller") else None
                 return AutomationResult(
                     action_id=action.action_id,
@@ -232,6 +262,13 @@ class BaseApplicationAdapter(IApplicationAdapter):
                     duration_sec=time.time() - start_time,
                 )
             else:
+                self.security_engine.enforce_security_check(
+                    action.action_type,
+                    approval_token=token,
+                    arguments={"target": action.target_label, "parameters": action_params},
+                    user_id=effective_user,
+                    require_approval=True,
+                )
                 return self.engine.action_executor.execute_action(action)
         except Exception as e:
             logger.error("Real action execution failed", error=str(e))
@@ -692,12 +729,18 @@ class BlenderApplicationAdapter(BaseApplicationAdapter):
             return False
         return action_type in self.BLENDER_STRUCTURED_ACTIONS or super().can_handle_action(action)
 
-    async def execute(self, action: AutomationAction) -> AutomationResult:
-        """Execute structured Blender operation."""
-        # 1. Security Check FIRST
-        self.security_engine.enforce_security_check(action.action_type)
-
+    async def execute(
+        self,
+        action: AutomationAction,
+        approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> AutomationResult:
+        """Execute structured Blender operation via ServerApprovalManager-gated BPY runner."""
         action_type = action.action_type.lower().replace("blender:", "")
+        action_params = dict(action.parameters or {})
+        token = approval_token or action_params.get("approval_token")
+        effective_user = user_id or action_params.get("user_id")
+        blend_filepath = action_params.get("blend_filepath")
 
         # Reject raw arbitrary Python string execution attempts
         if action_type in ("raw_python", "eval_python", "blender_bpy_script"):
@@ -718,7 +761,7 @@ class BlenderApplicationAdapter(BaseApplicationAdapter):
                 duration_sec=0.0,
             )
 
-        # Handle structured Blender operations
+        # Handle structured Blender operations (consumption enforced in execute_bpy)
         if action_type in self.BLENDER_STRUCTURED_ACTIONS:
             try:
                 validated_params = self.validator.validate_action(action)
@@ -732,9 +775,15 @@ class BlenderApplicationAdapter(BaseApplicationAdapter):
                 )
 
             is_running = await self.detect()
-            return await self.bpy_executor.execute_bpy(validated_params, is_blender_running=is_running)
+            return await self.bpy_executor.execute_bpy(
+                validated_params,
+                is_blender_running=is_running,
+                blend_filepath=blend_filepath,
+                approval_token=token,
+                user_id=effective_user,
+            )
 
-        return await super().execute(action)
+        return await super().execute(action, approval_token=token, user_id=effective_user)
 
     async def verify(self, action: AutomationAction, result: AutomationResult) -> VerificationResult:
         """Verify Blender state transition after action execution."""

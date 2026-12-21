@@ -45,40 +45,68 @@ FEMALE_NEURAL_VOICE_MAP = {
 
 
 def get_installed_sapi_voices() -> list:
-    """Dynamically queries installed Windows SAPI voices with metadata."""
-    ps_cmd = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        "$voices = $synth.GetInstalledVoices() | ForEach-Object { "
-        "  $v = $_.VoiceInfo; "
-        "  $isFem = ($v.Gender.ToString() -eq 'Female' -or $v.Name -match 'Zira|Heera|Hazel|Susan|Linda|Catherine|Eva|Hoda|Naayf|Julie'); "
-        "  [PSCustomObject]@{ "
-        "    name = $v.Name; "
-        "    culture = $v.Culture.Name; "
-        "    gender = $v.Gender.ToString(); "
-        "    age = $v.Age.ToString(); "
-        "    description = $v.Description; "
-        "    is_female = $isFem; "
-        "    is_default = $_.Enabled; "
-        "  } "
-        "}; "
-        "ConvertTo-Json @($voices)"
-    )
+    """Dynamically queries installed Windows SAPI voices directly from the Windows Registry (zero PowerShell/Add-Type)."""
+    if sys.platform != "win32":
+        return []
     try:
-        res = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            data = json.loads(res.stdout)
-            if isinstance(data, dict):
-                return [data]
-            return data
-    except Exception as exc:
-        sys.stderr.write(f"Failed to query SAPI voices: {exc}\n")
-    return []
+        import winreg
+    except ImportError:
+        return []
+
+    voices = []
+    seen = set()
+    reg_paths = [
+        r"SOFTWARE\Microsoft\Speech\Voices\Tokens",
+        r"SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens",
+    ]
+    for reg_path in reg_paths:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_path) as root_key:
+                idx = 0
+                while True:
+                    try:
+                        sub_name = winreg.EnumKey(root_key, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(root_key, sub_name) as token_key:
+                            try:
+                                desc, _ = winreg.QueryValueEx(token_key, "")
+                            except OSError:
+                                desc = sub_name
+                            with winreg.OpenKey(token_key, "Attributes") as attr_key:
+                                def _q(k: str, default: str = "") -> str:
+                                    try:
+                                        v, _ = winreg.QueryValueEx(attr_key, k)
+                                        return str(v)
+                                    except OSError:
+                                        return default
+                                name = _q("Name", str(desc))
+                                if not name or name in seen:
+                                    continue
+                                seen.add(name)
+                                gender = _q("Gender", "Unknown")
+                                lang_code = _q("Language", "")
+                                age = _q("Age", "Adult")
+                                is_fem = (
+                                    gender.lower() == "female"
+                                    or any(n in name.lower() for n in ("zira", "heera", "hazel", "susan", "linda", "catherine", "eva", "hoda", "naayf", "julie"))
+                                )
+                                voices.append({
+                                    "name": name,
+                                    "culture": lang_code,
+                                    "gender": gender,
+                                    "age": age,
+                                    "description": str(desc),
+                                    "is_female": is_fem,
+                                    "is_default": name.lower().startswith("microsoft zira"),
+                                })
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return voices
 
 
 def _resolve_neural_female_voice(voice_arg: str, language_arg: str) -> str:
@@ -168,17 +196,17 @@ def synthesize_local_sapi(
             text.replace("&", "&amp;")
             .replace("<", "&lt;")
             .replace(">", "&gt;")
-            .replace("'", "''")
             .replace('"', "&quot;")
         )
-        plain_escaped = text.replace("'", "''")
-
-        target_voice_clean = voice_name.strip().replace("'", "''")
+        ssml_payload = (
+            "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
+            f"<prosody pitch='{pitch_str}' rate='{rate_str}'>{escaped_xml}</prosody></speak>"
+        )
 
         ps_script = (
             "Add-Type -AssemblyName System.Speech; "
             "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-            f"$target = '{target_voice_clean}'; "
+            "$target = $env:NOVA_TTS_VOICE; "
             "$installed = $synth.GetInstalledVoices() | Select-Object -ExpandProperty VoiceInfo; "
             "if ($target) { "
             "  $matched = $installed | Where-Object { $_.Name -like \"*$target*\" } | Select-Object -First 1; "
@@ -187,22 +215,28 @@ def synthesize_local_sapi(
             "  $female = $installed | Where-Object { $_.Gender -eq [System.Speech.Synthesis.VoiceGender]::Female -or $_.Name -match 'Zira|Heera|Hazel|Eva' } | Select-Object -First 1; "
             "  if ($female) { $synth.SelectVoice($female.Name) } "
             "}; "
-            f"$synth.Rate = {sapi_int_rate}; "
-            f"$synth.Volume = {sapi_vol}; "
-            f"$synth.SetOutputToWaveFile('{wav_path}'); "
-            "$vCulture = if ($synth.Voice) { $synth.Voice.Culture.Name } else { 'en-US' }; "
-            f"$ssml = \"<speak version=''1.0'' xmlns=''http://www.w3.org/2001/10/synthesis'' xml:lang=''$vCulture''>"
-            f"<prosody pitch=''{pitch_str}'' rate=''{rate_str}''>{escaped_xml}</prosody></speak>\"; "
-            "try { $synth.SpeakSsml($ssml) } catch { $synth.Speak('" + plain_escaped + "') }; "
+            "$synth.Rate = [int]$env:NOVA_TTS_RATE; "
+            "$synth.Volume = [int]$env:NOVA_TTS_VOLUME; "
+            "$synth.SetOutputToWaveFile($env:NOVA_TTS_OUT); "
+            "try { $synth.SpeakSsml($env:NOVA_TTS_SSML) } catch { $synth.Speak($env:NOVA_TTS_TEXT) }; "
             "$actualName = if ($synth.Voice) { $synth.Voice.Name } else { 'windows-sapi' }; "
             "$synth.Dispose(); "
             "Write-Output \"VOICE_USED:$actualName\";"
         )
 
+        env = os.environ.copy()
+        env["NOVA_TTS_VOICE"] = voice_name.strip()
+        env["NOVA_TTS_RATE"] = str(sapi_int_rate)
+        env["NOVA_TTS_VOLUME"] = str(sapi_vol)
+        env["NOVA_TTS_OUT"] = wav_path
+        env["NOVA_TTS_SSML"] = ssml_payload
+        env["NOVA_TTS_TEXT"] = text
+
         res = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
             capture_output=True,
             text=True,
+            env=env,
             timeout=18,
         )
 

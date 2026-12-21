@@ -93,18 +93,21 @@ class LocalTTSEngine(ITextToSpeechProvider):
 
             # 2. Local Direct Windows System.Speech SAPI Fallback (100% offline, guaranteed)
             try:
-                escaped = text.replace("'", "''")
                 ps_script = (
                     "Add-Type -AssemblyName System.Speech; "
                     "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                    f"$synth.SetOutputToWaveFile('{dest_file}'); "
-                    f"$synth.Speak('{escaped}'); "
+                    "$synth.SetOutputToWaveFile($env:NOVA_TTS_OUT); "
+                    "$synth.Speak($env:NOVA_TTS_TEXT); "
                     "$synth.Dispose();"
                 )
+                env = os.environ.copy()
+                env["NOVA_TTS_OUT"] = dest_file
+                env["NOVA_TTS_TEXT"] = text
                 res = subprocess.run(
                     ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
                     capture_output=True,
                     text=True,
+                    env=env,
                     timeout=15,
                 )
                 if res.returncode == 0 and os.path.exists(dest_file) and os.path.getsize(dest_file) > 100:
