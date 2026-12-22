@@ -12,25 +12,13 @@ from alembic import context
 
 from app.database.base import Base
 from app.database.session import engine
-from app.database.models import (
-    User,
-    RefreshToken,
-    Conversation,
-    Message,
-    Session,
-    UserPreference,
-    AIProviderConfiguration,
-    DashboardSnapshot,
-    SystemMetric,
-    ResourceMetric,
-    GPUMetric,
-    ProcessMetric,
-    DashboardEvent,
-    DashboardNotification,
-    AnalyticsRecord,
-    HealthRecord,
-    DashboardConfiguration,
-)
+import app.database.models  # noqa: F401
+import app.code_intelligence.models  # noqa: F401
+import app.context_engine.models  # noqa: F401
+import app.inference.models  # noqa: F401
+import app.knowledge_graph.models  # noqa: F401
+import app.memory.models  # noqa: F401
+import app.vector_memory.models  # noqa: F401
 
 # Retrieve Alembic Config object
 config = context.config
@@ -54,6 +42,7 @@ def run_migrations_offline() -> None:
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
+        render_as_batch=url.startswith("sqlite"),
         dialect_opts={"paramstyle": "named"},
     )
 
@@ -63,7 +52,12 @@ def run_migrations_offline() -> None:
 
 def do_run_migrations(connection: Any) -> None:
     """Invokes the migration scripts within the transaction block context."""
-    context.configure(connection=connection, target_metadata=target_metadata)
+    is_sqlite = connection.dialect.name == "sqlite"
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        render_as_batch=is_sqlite,
+    )
     with context.begin_transaction():
         context.run_migrations()
 
