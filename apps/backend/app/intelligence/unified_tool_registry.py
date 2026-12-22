@@ -25,7 +25,7 @@ import structlog
 from app.security.workspace_guard import WorkspaceSecurityGuard, WorkspaceSecurityException
 from app.ai.desktop_automation.security_engine import SecurityEngine
 from app.ai.desktop_automation.exceptions import ApprovalRequiredError
-from app.security.approval_manager import approval_manager
+from app.security.approval_manager import approval_manager, active_bridge_approval_ctx
 from app.ai.desktop_automation.application_launcher import ApplicationLauncher
 from app.ai.desktop_automation.file_manager import FileManager
 from app.ai.desktop_automation.native_bridge_client import NativeBridgeClient
@@ -314,6 +314,9 @@ class UnifiedToolRegistry:
                     )
 
         # 3. Physical Tool Execution
+        ctx_reset = None
+        if perm_level in (ToolPermissionLevel.SENSITIVE, ToolPermissionLevel.RESTRICTED) and approval_token:
+            ctx_reset = active_bridge_approval_ctx.set((approval_token, user_id))
         try:
             handler = tool.handler
             if handler is None:
@@ -366,6 +369,9 @@ class UnifiedToolRegistry:
                 verified=False,
                 verification_details=f"Execution error: {exc}",
             )
+        finally:
+            if ctx_reset is not None:
+                active_bridge_approval_ctx.reset(ctx_reset)
 
     # =========================================================================
     # Default Core Tool Handlers & Verifiers
@@ -985,10 +991,19 @@ class UnifiedToolRegistry:
 
     def _handle_system_control(self, action: str, parameters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if self.bridge_client.is_available():
+            bridge_params = parameters or {}
+            bridge_token, bridge_user = approval_manager.issue_bridge_token_from_context(
+                capability="SYSTEM_CONTROL",
+                action=action,
+                target={},
+                parameters=bridge_params,
+            )
             res = self.bridge_client.execute_native(
                 capability="SYSTEM_CONTROL",
                 action=action,
-                parameters=parameters or {},
+                parameters=bridge_params,
+                approval_token=bridge_token,
+                user_id=bridge_user,
             )
             if res.get("status") != "COMPLETED":
                 res["status"] = "FAILED"

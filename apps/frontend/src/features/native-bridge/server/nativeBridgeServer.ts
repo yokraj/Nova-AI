@@ -11,6 +11,66 @@ import { ExecutableRegistry } from '../security/executableRegistry';
 import { BridgeOriginGuard } from '../security/bridgeOriginGuard';
 import { WindowsNativeHelper } from './windowsNativeHelper';
 
+export interface ApprovalVerificationResult {
+  valid: boolean;
+  reason?: string;
+  errorReason?: string;
+}
+
+export type ExternalApprovalVerifier = (payload: {
+  approvalToken: string;
+  userId: string;
+  capability: string;
+  action: string;
+  target: Record<string, any>;
+  parameters: Record<string, any>;
+  argsHash: string;
+}) => Promise<ApprovalVerificationResult>;
+
+export interface NativeBridgeServerOptions {
+  sessionSecret?: string;
+  approvalSecret?: string;
+  backendUrl?: string;
+  approvalVerifier?: ExternalApprovalVerifier;
+}
+
+function sortObjectKeysDeep(value: unknown): unknown {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sortObjectKeysDeep(item));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const [k, v] of entries) {
+      out[k] = sortObjectKeysDeep(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function computeNativeBridgeArgsHash(
+  capability: string,
+  action: string,
+  target: Record<string, any> = {},
+  parameters: Record<string, any> = {}
+): string {
+  const canonical = JSON.stringify(
+    sortObjectKeysDeep({
+      action,
+      capability,
+      parameters: parameters || {},
+      target: target || {},
+    })
+  );
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
 export class NativeBridgeServer {
   private server: http.Server | null = null;
   private port = 3001;
@@ -25,6 +85,10 @@ export class NativeBridgeServer {
   private tokenCreatedAtMs = Date.now();
   private readonly tokenTtlMs = 4 * 60 * 60 * 1000;
   private readonly hasPinnedSecret: boolean;
+  private approvalSigningSecret: string;
+  private backendUrl: string;
+  private approvalVerifier?: ExternalApprovalVerifier;
+  private consumedApprovalJtis = new Map<string, number>();
   private rotationTimer: NodeJS.Timeout | null = null;
   private sessionFilePath: string | null = null;
   private workspaceRoot: string;
@@ -59,14 +123,24 @@ export class NativeBridgeServer {
     'audiodg.exe',
   ]);
 
-  constructor(sessionSecret?: string) {
-    const pinned = sessionSecret || process.env.NOVA_BRIDGE_SESSION_SECRET;
+  constructor(secretOrOptions?: string | NativeBridgeServerOptions) {
+    const opts: NativeBridgeServerOptions =
+      typeof secretOrOptions === 'string' ? { sessionSecret: secretOrOptions } : secretOrOptions || {};
+    const pinned = opts.sessionSecret || process.env.NOVA_BRIDGE_SESSION_SECRET;
     this.hasPinnedSecret = Boolean(pinned && pinned.trim());
     this.masterKey = this.hasPinnedSecret ? pinned!.trim() : null;
     this.tokenCreatedAtMs = Date.now();
     this.sessionSecret = this.masterKey
       ? this.mintHmacSessionToken(this.masterKey, this.tokenTtlMs)
       : crypto.randomBytes(32).toString('hex');
+    const configuredApprovalSecret =
+      opts.approvalSecret ||
+      process.env.NOVA_APPROVAL_SIGNING_SECRET ||
+      this.masterKey ||
+      this.sessionSecret;
+    this.approvalSigningSecret = configuredApprovalSecret.trim();
+    this.backendUrl = (opts.backendUrl || process.env.NOVA_BACKEND_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+    this.approvalVerifier = opts.approvalVerifier;
     const rawRoot = process.env.NOVA_WORKSPACE_ROOT || 'C:\\Projects\\Nova-AI';
     try {
       this.workspaceRoot = fs.realpathSync(rawRoot);
@@ -309,7 +383,8 @@ export class NativeBridgeServer {
                 return;
               }
               const response = await this.handleNativeRequest(requestPayload);
-              res.writeHead(200, { 'Content-Type': 'application/json' });
+              const httpStatus = response.status === 'DENIED' ? 403 : 200;
+              res.writeHead(httpStatus, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify(response));
             } catch (err: any) {
               res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -363,6 +438,210 @@ export class NativeBridgeServer {
     });
   }
 
+  private purgeExpiredApprovalJtis(): void {
+    const now = Date.now();
+    for (const [jti, expMs] of this.consumedApprovalJtis.entries()) {
+      if (now >= expMs) {
+        this.consumedApprovalJtis.delete(jti);
+      }
+    }
+  }
+
+  private getApprovalVerificationKeys(): string[] {
+    const keys: string[] = [];
+    for (const k of [this.approvalSigningSecret, this.masterKey, this.sessionSecret, this.previousSecret]) {
+      if (k && !keys.includes(k)) {
+        keys.push(k);
+      }
+    }
+    return keys;
+  }
+
+  private verifySignedApprovalToken(
+    token: string,
+    request: NativeBridgeRequest,
+    userId: string,
+    expectedArgsHash: string
+  ): ApprovalVerificationResult {
+    const parts = token.split('.');
+    if (parts.length !== 3 || parts[0] !== 'nbappr_v1') {
+      return { valid: false, errorReason: 'INVALID_APPROVAL_TOKEN', reason: 'Malformed approval token format.' };
+    }
+    const [, payloadB64, sigHex] = parts;
+    if (!payloadB64 || !/^[a-f0-9]{64}$/i.test(sigHex)) {
+      return { valid: false, errorReason: 'INVALID_APPROVAL_TOKEN', reason: 'Malformed approval token signature.' };
+    }
+
+    const sigMatches = this.getApprovalVerificationKeys().some((key) => {
+      const expectedSig = crypto.createHmac('sha256', key).update(payloadB64).digest('hex');
+      return this.constantTimeEquals(expectedSig, sigHex.toLowerCase());
+    });
+    if (!sigMatches) {
+      return { valid: false, errorReason: 'INVALID_APPROVAL_TOKEN', reason: 'Approval token signature verification failed.' };
+    }
+
+    let claims: Record<string, any>;
+    try {
+      const rawJson = Buffer.from(payloadB64, 'base64url').toString('utf8');
+      claims = JSON.parse(rawJson);
+    } catch {
+      return { valid: false, errorReason: 'INVALID_APPROVAL_TOKEN', reason: 'Unreadable approval token payload.' };
+    }
+
+    const jti = typeof claims.jti === 'string' ? claims.jti.trim() : '';
+    const sub = typeof claims.sub === 'string' ? claims.sub.trim() : '';
+    const cap = typeof claims.cap === 'string' ? claims.cap.trim() : '';
+    const act = typeof claims.act === 'string' ? claims.act.trim() : '';
+    const argsHash = typeof claims.argsHash === 'string' ? claims.argsHash.trim().toLowerCase() : '';
+    const expRaw = Number(claims.exp);
+
+    if (!jti || !sub || !cap || !act || !/^[a-f0-9]{64}$/.test(argsHash) || !Number.isFinite(expRaw)) {
+      return { valid: false, errorReason: 'INVALID_APPROVAL_TOKEN', reason: 'Approval token is missing required security claims.' };
+    }
+
+    // Accept millisecond or second timestamps normalized to ms
+    const expMs = expRaw < 1e12 ? expRaw * 1000 : expRaw;
+    if (Date.now() >= expMs) {
+      return { valid: false, errorReason: 'APPROVAL_EXPIRED', reason: 'Approval token has expired.' };
+    }
+
+    this.purgeExpiredApprovalJtis();
+    if (this.consumedApprovalJtis.has(jti)) {
+      return { valid: false, errorReason: 'APPROVAL_REPLAYED', reason: 'Approval token has already been consumed (replay rejected).' };
+    }
+
+    if (!this.constantTimeEquals(sub, userId)) {
+      return { valid: false, errorReason: 'APPROVAL_OWNER_MISMATCH', reason: 'Approval token owner does not match request userId.' };
+    }
+
+    if (cap !== request.capability || act !== request.action) {
+      return {
+        valid: false,
+        errorReason: 'APPROVAL_ACTION_MISMATCH',
+        reason: `Approval token bound to ${cap}:${act}, not ${request.capability}:${request.action}.`,
+      };
+    }
+
+    if (!this.constantTimeEquals(argsHash, expectedArgsHash)) {
+      return {
+        valid: false,
+        errorReason: 'APPROVAL_ARGS_MISMATCH',
+        reason: 'Canonical argument hash mismatch: request arguments altered since approval.',
+      };
+    }
+
+    // Atomic single-use consumption before executing any OS side effect
+    this.consumedApprovalJtis.set(jti, expMs);
+    return { valid: true };
+  }
+
+  private async verifyApprovalToken(request: NativeBridgeRequest): Promise<ApprovalVerificationResult> {
+    const approvalToken = (request.authorization?.approvalToken || '').trim();
+    if (!approvalToken) {
+      return {
+        valid: false,
+        errorReason: 'MISSING_APPROVAL_TOKEN',
+        reason: `OS action ${request.capability}:${request.action} denied: explicit ServerApprovalManager approvalToken is required.`,
+      };
+    }
+
+    const userId = (request.authorization?.userId || '').trim();
+    if (!userId) {
+      return {
+        valid: false,
+        errorReason: 'MISSING_OWNER_IDENTITY',
+        reason: 'OS action denied: authenticated owner userId is required for approval binding.',
+      };
+    }
+
+    const expectedArgsHash = computeNativeBridgeArgsHash(
+      request.capability,
+      request.action,
+      request.target || {},
+      request.parameters || {}
+    );
+
+    if (approvalToken.startsWith('nbappr_v1.')) {
+      return this.verifySignedApprovalToken(approvalToken, request, userId, expectedArgsHash);
+    }
+
+    // Opaque ServerApprovalManager token (`appr_*`): verify & consume atomically via backend or injected verifier (fail closed)
+    const verifyPayload = {
+      approvalToken,
+      userId,
+      capability: request.capability,
+      action: request.action,
+      target: request.target || {},
+      parameters: request.parameters || {},
+      argsHash: expectedArgsHash,
+    };
+
+    if (this.approvalVerifier) {
+      try {
+        return await this.approvalVerifier(verifyPayload);
+      } catch (err: any) {
+        return {
+          valid: false,
+          errorReason: 'APPROVAL_VERIFIER_ERROR',
+          reason: `Approval verification failed: ${err?.message || err}`,
+        };
+      }
+    }
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
+      const verifySecret = this.approvalSigningSecret || this.sessionSecret;
+      const res = await fetch(`${this.backendUrl}/api/v1/approvals/bridge-verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Nova-Bridge-Token': verifySecret,
+        },
+        body: JSON.stringify(verifyPayload),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        let detail = `Backend approval verifier rejected token (HTTP ${res.status}).`;
+        try {
+          const errJson = (await res.json()) as Record<string, any>;
+          if (errJson?.detail) detail = String(errJson.detail);
+        } catch {
+          // Preserve HTTP status detail
+        }
+        return {
+          valid: false,
+          errorReason: detail.toLowerCase().includes('consumed')
+            ? 'APPROVAL_REPLAYED'
+            : detail.toLowerCase().includes('expired')
+              ? 'APPROVAL_EXPIRED'
+              : detail.toLowerCase().includes('hash') || detail.toLowerCase().includes('altered')
+                ? 'APPROVAL_ARGS_MISMATCH'
+                : 'APPROVAL_DENIED',
+          reason: detail,
+        };
+      }
+
+      const data = (await res.json()) as Record<string, any>;
+      if (data?.valid === true) {
+        return { valid: true };
+      }
+      return {
+        valid: false,
+        errorReason: 'APPROVAL_DENIED',
+        reason: String(data?.message || 'Backend rejected approval token.'),
+      };
+    } catch (err: any) {
+      return {
+        valid: false,
+        errorReason: 'APPROVAL_BACKEND_UNREACHABLE',
+        reason: `Fail-closed rejection: unable to verify ServerApprovalManager token (${err?.message || err}).`,
+      };
+    }
+  }
+
   async handleNativeRequest(request: NativeBridgeRequest): Promise<NativeBridgeResponse> {
     const startedAt = Date.now();
     const securityCheck = this.securityGuard.validateRequest(request);
@@ -375,6 +654,19 @@ export class NativeBridgeServer {
         message: securityCheck.reason || 'Security policy rejection.',
         durationSeconds: (Date.now() - startedAt) / 1000,
         errorReason: 'SECURITY_VIOLATION',
+        timestamp: new Date().toISOString(),
+      };
+    }
+
+    const approvalCheck = await this.verifyApprovalToken(request);
+    if (!approvalCheck.valid) {
+      return {
+        requestId: request.requestId,
+        status: 'DENIED',
+        verification: 'VERIFICATION_FAILED',
+        message: approvalCheck.reason || 'ServerApprovalManager approval verification failed.',
+        durationSeconds: (Date.now() - startedAt) / 1000,
+        errorReason: approvalCheck.errorReason || 'APPROVAL_DENIED',
         timestamp: new Date().toISOString(),
       };
     }

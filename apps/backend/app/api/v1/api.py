@@ -81,6 +81,10 @@ router.include_router(agents_router)
 from app.api.v1.audit_router import router as audit_router
 router.include_router(audit_router)
 
+# Mount server approval endpoints
+from app.api.v1.approvals_router import router as approvals_router
+router.include_router(approvals_router)
+
 # Mount health monitoring endpoints
 from app.api.routers.health import router as health_router
 router.include_router(health_router)

@@ -10,11 +10,17 @@ Guarantees:
 - Fail-closed security: missing, expired, altered, or already consumed tokens are rejected.
 """
 
+import base64
+import contextvars
 import hashlib
+import hmac
 import json
+import os
 import secrets
+import tempfile
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
@@ -73,6 +79,55 @@ def canonicalize_arguments_hash(arguments: Dict[str, Any]) -> str:
     except Exception:
         serialized = str(arguments)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def compute_bridge_args_hash(
+    capability: str,
+    action: str,
+    target: Optional[Dict[str, Any]] = None,
+    parameters: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Computes compact canonical SHA-256 hash aligned byte-for-byte with NativeBridgeServer."""
+    payload = {
+        "action": action,
+        "capability": capability,
+        "parameters": parameters or {},
+        "target": target or {},
+    }
+    serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def resolve_bridge_signing_secret() -> Optional[str]:
+    """Resolves the shared Native Bridge signing/session secret from env or active session file."""
+    for env_key in ("NOVA_APPROVAL_SIGNING_SECRET", "NOVA_BRIDGE_SESSION_SECRET"):
+        val = os.getenv(env_key)
+        if val and val.strip():
+            return val.strip()
+
+    candidates = []
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(os.path.join(local_app_data, "Nova-AI", "bridge_session.json"))
+    candidates.append(os.path.join(tempfile.gettempdir(), "nova-ai-bridge-session.json"))
+
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                expires_at = data.get("expiresAt")
+                if isinstance(expires_at, str) and expires_at.strip():
+                    import datetime
+                    exp_dt = datetime.datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+                    if datetime.datetime.now(datetime.timezone.utc) >= exp_dt:
+                        continue
+                tok = data.get("token")
+                if isinstance(tok, str) and tok.strip():
+                    return tok.strip()
+            except Exception:
+                continue
+    return None
 
 
 class ServerApprovalManager:
@@ -335,6 +390,80 @@ class ServerApprovalManager:
         with self._lock:
             return self._approvals.get(approval_id)
 
+    def issue_bridge_execution_token(
+        self,
+        approval_id: str,
+        capability: str,
+        action: str,
+        target: Optional[Dict[str, Any]] = None,
+        parameters: Optional[Dict[str, Any]] = None,
+        user_id: Optional[str] = None,
+        ttl_seconds: float = 120.0,
+        signing_secret: Optional[str] = None,
+    ) -> Optional[str]:
+        """Issues a short-lived single-use HMAC-signed bridge grant for an already-authorized approval."""
+        with self._lock:
+            record = self._approvals.get(approval_id)
+            if not record:
+                return None
+            if record.status not in (ApprovalStatus.APPROVED, ApprovalStatus.CONSUMED):
+                return None
+            if record.is_expired():
+                return None
+            effective_user = user_id or record.user_id or record.authorized_executor_id or "python-backend"
+            if record.user_id is not None and user_id is not None:
+                allowed = {record.user_id}
+                if record.authorized_executor_id:
+                    allowed.add(record.authorized_executor_id)
+                if user_id not in allowed:
+                    return None
+
+        secret = signing_secret or resolve_bridge_signing_secret()
+        if not secret:
+            return None
+
+        claims = {
+            "jti": f"nbjti_{approval_id}_{secrets.token_hex(8)}",
+            "sub": str(effective_user),
+            "cap": capability,
+            "act": action,
+            "argsHash": compute_bridge_args_hash(capability, action, target, parameters),
+            "exp": int((time.time() + ttl_seconds) * 1000),
+        }
+        payload_bytes = json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
+        sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+        return f"nbappr_v1.{payload_b64}.{sig}"
+
+    def issue_bridge_token_from_context(
+        self,
+        capability: str,
+        action: str,
+        target: Optional[Dict[str, Any]] = None,
+        parameters: Optional[Dict[str, Any]] = None,
+        explicit_approval_id: Optional[str] = None,
+        explicit_user_id: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Issues a short-lived bridge token + matching owner user_id from current approved context."""
+        ctx_val = active_bridge_approval_ctx.get()
+        approval_id = explicit_approval_id or (ctx_val[0] if ctx_val else None)
+        user_id = explicit_user_id if explicit_user_id is not None else (ctx_val[1] if ctx_val else None)
+        if not approval_id:
+            return None, user_id
+        token = self.issue_bridge_execution_token(
+            approval_id=approval_id,
+            capability=capability,
+            action=action,
+            target=target,
+            parameters=parameters,
+            user_id=user_id,
+        )
+        effective_user = user_id
+        if not effective_user:
+            rec = self.get_approval(approval_id)
+            effective_user = (rec.user_id or rec.authorized_executor_id or "python-backend") if rec else "python-backend"
+        return token, effective_user
+
     def list_pending(self, user_id: Optional[str] = None, include_all: bool = False) -> List[PendingApprovalRecord]:
         """Lists active pending approvals, fail-closed unless filtered by user or explicit admin flag."""
         with self._lock:
@@ -361,4 +490,9 @@ class ServerApprovalManager:
 
 # Canonical singleton accessor
 approval_manager = ServerApprovalManager()
+
+# Execution-scoped approved token propagation into nested Native Bridge adapters
+active_bridge_approval_ctx: contextvars.ContextVar[Optional[Tuple[str, Optional[str]]]] = contextvars.ContextVar(
+    "nova_active_bridge_approval_ctx", default=None
+)
 

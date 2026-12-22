@@ -222,11 +222,23 @@ class ApplicationLauncher:
         # 1. Try Native Bridge first if available
         if self.bridge_client.is_available():
             try:
+                from app.security.approval_manager import approval_manager
+
+                bridge_target = {"applicationAlias": allowlist_key}
+                bridge_params = {"args": arguments or []}
+                bridge_token, bridge_user = approval_manager.issue_bridge_token_from_context(
+                    capability="APPLICATION_CONTROL",
+                    action="OPEN_APPLICATION",
+                    target=bridge_target,
+                    parameters=bridge_params,
+                )
                 res = self.bridge_client.execute_native(
                     capability="APPLICATION_CONTROL",
                     action="OPEN_APPLICATION",
-                    target={"applicationAlias": allowlist_key},
-                    parameters={"args": arguments or []},
+                    target=bridge_target,
+                    parameters=bridge_params,
+                    approval_token=bridge_token,
+                    user_id=bridge_user,
                 )
             except (TimeoutError, ConnectionError, OSError) as e:
                 logger.warning("native_bridge_transport_fallback", app=allowlist_key, error=str(e))

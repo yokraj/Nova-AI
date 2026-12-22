@@ -110,6 +110,7 @@ class NativeBridgeClient:
         parameters: Optional[Dict[str, Any]] = None,
         risk_level: str = "LOW",
         approval_token: Optional[str] = None,
+        user_id: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Executes native OS action via Native Bridge HTTP endpoint /api/v1/native-execute.
@@ -142,7 +143,7 @@ class NativeBridgeClient:
         call_timeout = timeout if timeout is not None else self.default_timeout
 
         auth_payload: Dict[str, Any] = {
-            "userId": "python-backend",
+            "userId": user_id or "python-backend",
             "riskLevel": risk_level,
         }
         if approval_token:
