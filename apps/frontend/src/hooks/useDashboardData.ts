@@ -277,7 +277,7 @@ export function useDashboardData() {
     connectionStatus,
     health,
     lastError,
-    refresh: () => fetchDashboardData(true),
+    refresh: (isManualRefresh: boolean = true) => fetchDashboardData(isManualRefresh),
     pauseMission,
     resumeMission,
     cancelMission,

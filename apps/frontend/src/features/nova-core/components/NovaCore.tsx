@@ -21,6 +21,11 @@ export const NovaCore: React.FC<NovaCoreProps> = ({
 
   // Color mapping per visual state
   const stateGlowStyles: Record<NovaCoreState, { halo: string; border: string; particleColor: string }> = {
+    SLEEPING: {
+      halo: 'shadow-[0_0_50px_rgba(148,163,184,0.2)] bg-slate-500/10',
+      border: 'border-slate-500/30',
+      particleColor: '#94a3b8',
+    },
     IDLE: {
       halo: 'shadow-[0_0_70px_rgba(0,240,255,0.25)] bg-cyan-500/10',
       border: 'border-cyan-500/30',
@@ -30,6 +35,11 @@ export const NovaCore: React.FC<NovaCoreProps> = ({
       halo: 'shadow-[0_0_100px_rgba(0,240,255,0.65)] bg-cyan-400/20',
       border: 'border-cyan-400',
       particleColor: '#38bdf8',
+    },
+    TRANSCRIBING: {
+      halo: 'shadow-[0_0_95px_rgba(56,189,248,0.55)] bg-sky-500/20',
+      border: 'border-sky-400/70',
+      particleColor: '#7dd3fc',
     },
     THINKING: {
       halo: 'shadow-[0_0_90px_rgba(168,85,247,0.55)] bg-purple-500/20',
@@ -65,6 +75,11 @@ export const NovaCore: React.FC<NovaCoreProps> = ({
       halo: 'shadow-[0_0_85px_rgba(0,240,255,0.5)] bg-cyan-500/20',
       border: 'border-cyan-400/80',
       particleColor: '#38bdf8',
+    },
+    INTERRUPTED: {
+      halo: 'shadow-[0_0_80px_rgba(251,146,60,0.5)] bg-orange-500/20',
+      border: 'border-orange-400/70',
+      particleColor: '#fb923c',
     },
     SUCCESS: {
       halo: 'shadow-[0_0_90px_rgba(16,185,129,0.65)] bg-emerald-500/20',

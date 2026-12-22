@@ -330,6 +330,7 @@ export const useUniversalCommand = () => {
     approveCurrentCommand,
     rejectCurrentCommand,
     cancelCommand: cancelExecution,
+    cancelExecution,
     isDrawerOpen,
     drawerDomain,
     openDrawer,

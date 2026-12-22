@@ -37,17 +37,22 @@ export class MockTextToSpeechEngine implements TextToSpeechProvider {
   private timer: any = null;
   private currentProgress = 0;
 
-  speak(text: string, onProgress: (pct: number) => void, onComplete: () => void) {
+  speak(
+    _text: string,
+    onProgress?: (pct: number) => void,
+    onComplete?: () => void,
+    _onError?: (err: string) => void
+  ) {
     this.stop();
     this.currentProgress = 0;
 
     this.timer = setInterval(() => {
       this.currentProgress += 5;
-      onProgress(this.currentProgress);
+      onProgress?.(this.currentProgress);
 
       if (this.currentProgress >= 100) {
         this.stop();
-        onComplete();
+        onComplete?.();
       }
     }, 150);
   }

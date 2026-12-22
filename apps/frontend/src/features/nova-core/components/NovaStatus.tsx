@@ -15,6 +15,11 @@ export const NovaStatus: React.FC<NovaStatusProps> = ({
   className,
 }) => {
   const statusInfo: Record<NovaCoreState, { title: string; subtitle: string; color: string }> = {
+    SLEEPING: {
+      title: 'STANDBY',
+      subtitle: '"Say wake phrase to activate."',
+      color: 'text-slate-400',
+    },
     IDLE: {
       title: 'NOVA CORE',
       subtitle: 'READY FOR COMMANDS',
@@ -24,6 +29,11 @@ export const NovaStatus: React.FC<NovaStatusProps> = ({
       title: 'LISTENING',
       subtitle: '"I\'m listening..."',
       color: 'text-cyan-300 animate-pulse',
+    },
+    TRANSCRIBING: {
+      title: 'TRANSCRIBING',
+      subtitle: '"Converting speech to text..."',
+      color: 'text-sky-300',
     },
     THINKING: {
       title: 'THINKING',
@@ -59,6 +69,11 @@ export const NovaStatus: React.FC<NovaStatusProps> = ({
       title: 'SPEAKING',
       subtitle: '"Nova Speaking..."',
       color: 'text-cyan-300',
+    },
+    INTERRUPTED: {
+      title: 'INTERRUPTED',
+      subtitle: '"Listening for new input..."',
+      color: 'text-orange-400',
     },
     SUCCESS: {
       title: 'TASK COMPLETE',
