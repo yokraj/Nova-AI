@@ -307,7 +307,9 @@ export class WebSpeechToTextEngine implements SpeechToTextProvider {
     if (this.recognition) {
       try {
         this.recognition.stop();
-      } catch {}
+      } catch {
+        // Ignore speech recognition stop errors
+      }
       this.recognition = null;
     }
   }
@@ -477,7 +479,9 @@ export class WebTextToSpeechEngine implements TextToSpeechProvider {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
-      } catch {}
+      } catch {
+        // Ignore speechSynthesis cancel errors
+      }
     }
   }
 
@@ -485,7 +489,9 @@ export class WebTextToSpeechEngine implements TextToSpeechProvider {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.pause();
-      } catch {}
+      } catch {
+        // Ignore speechSynthesis pause errors
+      }
     }
   }
 
@@ -493,7 +499,9 @@ export class WebTextToSpeechEngine implements TextToSpeechProvider {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.resume();
-      } catch {}
+      } catch {
+        // Ignore speechSynthesis resume errors
+      }
     }
   }
 }

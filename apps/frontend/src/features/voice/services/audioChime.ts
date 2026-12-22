@@ -131,7 +131,9 @@ export class AudioChimeService {
     if (this.audioCtx) {
       try {
         this.audioCtx.close();
-      } catch {}
+      } catch {
+        // AudioContext already closed during disposal
+      }
       this.audioCtx = null;
     }
   }

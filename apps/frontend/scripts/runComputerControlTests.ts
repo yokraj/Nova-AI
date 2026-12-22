@@ -31,7 +31,9 @@ async function runComputerControlTests() {
     try {
       const resp = await fetch('http://127.0.0.1:3001/health');
       if (resp.ok) serverStarted = true;
-    } catch {}
+    } catch {
+      // Bridge server not yet listening
+    }
   }
   logResult('Native Bridge Server Start', serverStarted, 'Server bound to 127.0.0.1:3001');
 

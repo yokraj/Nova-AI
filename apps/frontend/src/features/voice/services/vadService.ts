@@ -174,21 +174,27 @@ export class VoiceActivityDetector {
     if (this.sourceNode) {
       try {
         this.sourceNode.disconnect();
-      } catch {}
+      } catch {
+        // Audio node already disconnected
+      }
       this.sourceNode = null;
     }
 
     if (this.analyser) {
       try {
         this.analyser.disconnect();
-      } catch {}
+      } catch {
+        // Analyser node already disconnected
+      }
       this.analyser = null;
     }
 
     if (this.audioCtx) {
       try {
         this.audioCtx.close();
-      } catch {}
+      } catch {
+        // AudioContext already closed
+      }
       this.audioCtx = null;
     }
   }

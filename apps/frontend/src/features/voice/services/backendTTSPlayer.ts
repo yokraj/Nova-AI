@@ -49,7 +49,9 @@ export class BackendTTSAudioPlayer {
     if (this.abortController) {
       try {
         this.abortController.abort();
-      } catch {}
+      } catch {
+        // Ignore abort errors on stop
+      }
       this.abortController = null;
     }
 
@@ -59,14 +61,18 @@ export class BackendTTSAudioPlayer {
         this.currentAudio.currentTime = 0;
         this.currentAudio.removeAttribute('src');
         this.currentAudio.load();
-      } catch {}
+      } catch {
+        // Ignore HTMLAudioElement teardown errors
+      }
       this.currentAudio = null;
     }
 
     if (this.currentObjectUrl) {
       try {
         URL.revokeObjectURL(this.currentObjectUrl);
-      } catch {}
+      } catch {
+        // Ignore object URL revocation errors
+      }
       this.currentObjectUrl = null;
     }
 
@@ -128,7 +134,9 @@ export class BackendTTSAudioPlayer {
         try {
           const parsed = JSON.parse(errorText);
           errMsg = parsed.detail || parsed.message || errMsg;
-        } catch {}
+        } catch {
+          // Preserve raw HTTP error message when body is not JSON
+        }
         throw new Error(`TTS synthesis endpoint failed: ${errMsg}`);
       }
 
@@ -219,7 +227,9 @@ export class BackendTTSAudioPlayer {
         try {
           const parsed = JSON.parse(errorText);
           errMsg = parsed.detail || parsed.message || errMsg;
-        } catch {}
+        } catch {
+          // Preserve raw HTTP error message when body is not JSON
+        }
         throw new Error(`Voice preview failed: ${errMsg}`);
       }
 
@@ -278,7 +288,9 @@ export class BackendTTSAudioPlayer {
     if (this.currentObjectUrl) {
       try {
         URL.revokeObjectURL(this.currentObjectUrl);
-      } catch {}
+      } catch {
+        // Ignore object URL revocation errors on cleanup
+      }
       this.currentObjectUrl = null;
     }
     this.currentAudio = null;

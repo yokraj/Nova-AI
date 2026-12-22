@@ -97,7 +97,9 @@ export class AudioCaptureService {
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       try {
         this.mediaRecorder.stop();
-      } catch {}
+      } catch {
+        // Ignore recorder stop errors when resetting slice
+      }
     }
 
     let mimeType = 'audio/webm';
@@ -223,7 +225,9 @@ export class AudioCaptureService {
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       try {
         this.mediaRecorder.stop();
-      } catch {}
+      } catch {
+        // Ignore recorder stop errors when resetting slice
+      }
     }
     this.releaseResources();
   }
@@ -238,7 +242,9 @@ export class AudioCaptureService {
       this.mediaStream.getTracks().forEach((track) => {
         try {
           track.stop();
-        } catch {}
+        } catch {
+          // Ignore track stop errors during cleanup
+        }
       });
       this.mediaStream = null;
     }

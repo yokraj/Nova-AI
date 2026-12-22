@@ -99,7 +99,7 @@ export class SpeechPreparationService {
     cleaned = cleaned.replace(/```[a-z]*\s*([\s\S]*?)```/gi, (_match, codeContent) => {
       const lineCount = codeContent.trim().split('\n').length;
       if (lineCount <= 2) {
-        return ' ' + codeContent.replace(/[{}\[\]();=]/g, ' ').trim() + ' ';
+        return ' ' + codeContent.replace(/[{}[\]();=]/g, ' ').trim() + ' ';
       }
       return ' I have displayed the code on screen. ';
     });
@@ -110,7 +110,7 @@ export class SpeechPreparationService {
       return token
         .replace(/_/g, ' ')
         .replace(/([a-z])([A-Z])/g, '$1 $2')
-        .replace(/[(){}\[\];:]/g, '');
+        .replace(/[(){}[\];:]/g, '');
     });
 
     // 4. Markdown links [Title](url) -> Title

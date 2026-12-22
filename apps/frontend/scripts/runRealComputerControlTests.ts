@@ -60,7 +60,9 @@ async function runRealComputerControlTests() {
     try {
       const resp = await fetch('http://127.0.0.1:3001/health');
       if (resp.ok) started = true;
-    } catch {}
+    } catch {
+      // Bridge server not yet listening
+    }
   }
   if (!started) {
     console.error('Failed to start NativeBridgeServer on port 3001');

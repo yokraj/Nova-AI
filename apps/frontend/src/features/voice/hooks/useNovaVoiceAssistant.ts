@@ -442,7 +442,9 @@ export function useNovaVoiceAssistant({
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
-      } catch {}
+      } catch {
+        // Ignore stop errors during cleanup
+      }
       recognitionRef.current = null;
     }
 
@@ -582,7 +584,9 @@ export function useNovaVoiceAssistant({
             recognition.onerror = () => {};
             recognition.start();
             recognitionRef.current = recognition;
-          } catch {}
+          } catch {
+            // Ignore speech recognition restart errors
+          }
         }
       }
     } catch (err: any) {
@@ -686,7 +690,9 @@ export function useNovaVoiceAssistant({
     if (recognitionRef.current) {
       try {
         recognitionRef.current.abort();
-      } catch {}
+      } catch {
+        // Ignore abort errors when resetting recognition
+      }
       recognitionRef.current = null;
     }
 
@@ -859,7 +865,9 @@ export function useNovaVoiceAssistant({
       if (recognitionRef.current) {
         try {
           recognitionRef.current.abort();
-        } catch {}
+        } catch {
+          // Ignore abort errors on unmount
+        }
       }
     };
   }, []);
