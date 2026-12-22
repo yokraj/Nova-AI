@@ -47,23 +47,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const [hoveredItem, setHoveredItem] = useState<string | null>(null);
 
-  // 8 Primary Navigation Rail Items required by JARVIS OS directive
+  // Primary OS Navigation Rail Items
   const primaryRailItems: RailItem[] = [
-    { to: '/', label: 'Home', icon: Sparkles, exact: true },
-    { to: '/chat', label: 'Intelligence / Chat', icon: MessageSquare, badge: 'AI' },
-    { to: '/computer-control', label: 'Applications', icon: Monitor },
+    { to: '/', label: 'Command Center', icon: Sparkles, exact: true },
+    { to: '/workflows', label: 'Workspace', icon: Layers },
     { to: '/agents', label: 'Agents', icon: Bot, badge: 'Auto' },
     { to: '/memory', label: 'Memory', icon: Brain },
     { to: '/devices', label: 'Devices', icon: Cpu },
-    { to: '/analytics', label: 'Analytics', icon: BarChart3 },
+    { to: '/mission-control', label: 'Browser & Schedules', icon: Rocket },
+    { to: '/analytics', label: 'Activity History', icon: BarChart3 },
     { to: '/settings', label: 'Settings', icon: Settings },
   ];
 
-  // Secondary capabilities preserved in expandable section or mobile drawer
+  // Secondary capabilities preserved in mobile drawer
   const secondaryItems: RailItem[] = [
-    { to: '/mission-control', label: 'Missions', icon: Rocket },
+    { to: '/chat', label: 'Intelligence / Chat', icon: MessageSquare },
+    { to: '/computer-control', label: 'Approvals & Control', icon: Monitor },
     { to: '/skills', label: 'Skills', icon: Zap },
-    { to: '/workflows', label: 'Workflows', icon: Layers },
     { to: '/terminal', label: 'Terminal', icon: Terminal },
     { to: '/voice', label: 'Voice Center', icon: Mic },
     { to: '/knowledge', label: 'Knowledge Graph', icon: BookOpen },
@@ -137,7 +137,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <>
       {/* 1. Desktop Slim Icon Rail */}
-      <aside className="hidden md:flex flex-col items-center justify-between py-4 w-16 border-r border-cyan-500/20 bg-[#02040a]/90 backdrop-blur-2xl z-20 shrink-0 min-h-[calc(100vh-3.5rem)] select-none">
+      <aside className="hidden md:flex flex-col items-center justify-between py-4 w-16 border-r border-cyan-500/20 bg-[#02040a]/90 backdrop-blur-2xl z-20 shrink-0 h-full overflow-y-auto no-scrollbar select-none">
         {/* Top Primary Icons */}
         <div className="w-full flex flex-col items-center space-y-4">
           <div className="w-6 h-[1px] bg-cyan-500/30 mb-1" />

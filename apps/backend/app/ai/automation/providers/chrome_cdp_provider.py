@@ -23,12 +23,14 @@ logger = structlog.get_logger("chrome_cdp_provider")
 class ChromeCDPBrowserProvider:
     """Native Chrome browser automation provider using Chrome DevTools Protocol (CDP)."""
 
-    def __init__(self, port: int = 9222, headless: bool = True) -> None:
+    def __init__(self, port: int = 9222, headless: bool = True, allow_loopback: bool = False) -> None:
         self.port = port
         self.headless = headless
+        self.allow_loopback = allow_loopback
         self._process: Optional[subprocess.Popen] = None
         self._ws_url: Optional[str] = None
         self._target_id: Optional[str] = None
+        self._active_tab_id: Optional[str] = None
         self._is_connected = False
         self._msg_id = 0
         self._controller_grants: Set[str] = set()
@@ -170,18 +172,24 @@ class ChromeCDPBrowserProvider:
                     return resp.get("result", {})
 
     async def _get_page_ws_url(self) -> str:
-        """Retrieves or creates active page tab WebSocket URL."""
+        """Retrieves or creates active page tab WebSocket URL, honoring active tab selection."""
         await self._ensure_browser_started()
         async with httpx.AsyncClient(timeout=5.0) as client:
             res = await client.get(f"http://127.0.0.1:{self.port}/json/list")
             tabs = res.json()
-            page_tabs = [t for t in tabs if t.get("type") == "page"]
+            page_tabs = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
             if page_tabs:
+                if self._active_tab_id:
+                    matched = next((t for t in page_tabs if t.get("id") == self._active_tab_id), None)
+                    if matched:
+                        return matched["webSocketDebuggerUrl"]
+                self._active_tab_id = page_tabs[0].get("id")
                 return page_tabs[0]["webSocketDebuggerUrl"]
 
             # Create a new tab if none exist
             new_res = await client.put(f"http://127.0.0.1:{self.port}/json/new?about:blank")
             new_tab = new_res.json()
+            self._active_tab_id = new_tab.get("id")
             return new_tab["webSocketDebuggerUrl"]
 
     async def open_url(self, url: str) -> None:
@@ -189,12 +197,14 @@ class ChromeCDPBrowserProvider:
         await self.navigate(url)
 
     async def navigate(self, url: str) -> None:
-        """Navigates active page to target URL."""
+        """Validates URL safety and navigates active page to target URL."""
+        from app.ai.automation.navigation_engine import validate_safe_browser_url
+
+        safe_url = validate_safe_browser_url(url, allow_about_blank=True, allow_loopback=self.allow_loopback)
         ws_url = await self._get_page_ws_url()
-        res = await self._send_cdp("Page.navigate", {"url": url}, target_ws_url=ws_url)
-        # Wait briefly for load event
+        await self._send_cdp("Page.navigate", {"url": safe_url}, target_ws_url=ws_url)
         await asyncio.sleep(1.0)
-        logger.info("CDP navigated to URL", url=url)
+        logger.info("CDP navigated to URL", url=safe_url)
 
     async def refresh(self) -> None:
         """Reloads active page."""
@@ -335,22 +345,26 @@ class ChromeCDPBrowserProvider:
         }
 
     async def list_tabs(self) -> List[Dict[str, Any]]:
-        """Retrieves list of active browser tabs from CDP endpoint."""
+        """Retrieves list of active browser tabs from CDP endpoint and syncs active tab ID."""
         await self._ensure_browser_started()
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 res = await client.get(f"http://127.0.0.1:{self.port}/json/list")
                 tabs = res.json()
+                page_tabs = [t for t in tabs if t.get("type") == "page"]
+                live_ids = {t.get("id") for t in page_tabs if t.get("id")}
+                if self._active_tab_id not in live_ids:
+                    self._active_tab_id = page_tabs[0].get("id") if page_tabs else None
                 return [
                     {
                         "id": t.get("id"),
                         "title": t.get("title", ""),
                         "url": t.get("url", ""),
                         "type": t.get("type"),
+                        "active": t.get("id") == self._active_tab_id,
                         "ws_url": t.get("webSocketDebuggerUrl"),
                     }
-                    for t in tabs
-                    if t.get("type") == "page"
+                    for t in page_tabs
                 ]
         except Exception:
             return []
@@ -361,16 +375,25 @@ class ChromeCDPBrowserProvider:
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 res = await client.get(f"http://127.0.0.1:{self.port}/json/activate/{tab_id}")
-                return res.status_code == 200
+                if res.status_code == 200:
+                    self._active_tab_id = tab_id
+                    return True
+                return False
         except Exception:
             return False
 
     async def new_tab(self, url: str = "about:blank") -> Dict[str, Any]:
-        """Creates a new browser tab and navigates to target URL."""
+        """Creates a new browser tab and navigates to validated target URL."""
+        from urllib.parse import quote
+        from app.ai.automation.navigation_engine import validate_safe_browser_url
+
+        safe_url = validate_safe_browser_url(url, allow_about_blank=True, allow_loopback=self.allow_loopback)
         await self._ensure_browser_started()
         async with httpx.AsyncClient(timeout=3.0) as client:
-            res = await client.put(f"http://127.0.0.1:{self.port}/json/new?{url}")
+            res = await client.put(f"http://127.0.0.1:{self.port}/json/new?{quote(safe_url, safe=':/?&=#')}")
             tab_info = res.json()
+            if tab_info.get("id"):
+                self._active_tab_id = tab_info.get("id")
             return {
                 "id": tab_info.get("id"),
                 "url": tab_info.get("url"),
@@ -378,12 +401,17 @@ class ChromeCDPBrowserProvider:
             }
 
     async def close_tab(self, tab_id: str) -> bool:
-        """Closes target tab by ID."""
+        """Closes target tab by ID and re-anchors active tab to remaining live tab."""
         await self._ensure_browser_started()
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 res = await client.get(f"http://127.0.0.1:{self.port}/json/close/{tab_id}")
-                return res.status_code == 200
+                if res.status_code == 200:
+                    if self._active_tab_id == tab_id:
+                        self._active_tab_id = None
+                        await self.list_tabs()
+                    return True
+                return False
         except Exception:
             return False
 
@@ -482,7 +510,10 @@ class ChromeCDPBrowserProvider:
         start_t = time.time()
         timeout_sec = timeout_ms / 1000.0
         while time.time() - start_t < timeout_sec:
-            is_ready = await self._evaluate_js(js_code)
+            try:
+                is_ready = await asyncio.wait_for(self._evaluate_js(js_code), timeout=1.5)
+            except Exception:
+                is_ready = False
             if is_ready:
                 await asyncio.sleep(0.2)
                 return True

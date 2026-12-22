@@ -190,7 +190,7 @@ export const DashboardPage: React.FC = () => {
             Nova AI OS • Command Viewport
           </span>
           <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border border-slate-700 bg-slate-900/60 text-slate-400">
-            {activeView === 'cockpit' ? 'CINEMATIC COCKPIT' : 'OPERATIONS GRID (14 WIDGETS)'}
+            {activeView === 'cockpit' ? 'RED PANDA COCKPIT' : 'OPERATIONS GRID (14 WIDGETS)'}
           </span>
         </div>
 
@@ -212,7 +212,7 @@ export const DashboardPage: React.FC = () => {
             )}
           >
             <Compass className="w-3.5 h-3.5" />
-            <span>JARVIS Cockpit</span>
+            <span>Red Panda Cockpit</span>
           </button>
 
           <button
@@ -244,10 +244,10 @@ export const DashboardPage: React.FC = () => {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -6 }}
             transition={{ duration: 0.2 }}
-            className="w-full flex flex-1 min-w-0"
+            className="w-full flex flex-1 min-w-0 items-start gap-4"
           >
             {/* Central Command Stage */}
-            <div className="flex-1 flex flex-col items-center justify-center min-w-0 max-w-5xl mx-auto space-y-2.5 sm:space-y-3.5 z-10">
+            <div className="flex-1 flex flex-col items-center justify-start py-2 sm:py-4 min-w-0 max-w-5xl mx-auto space-y-3 sm:space-y-4 z-10">
               {/* 1. Central Holographic Core & Greeting */}
               <div className="w-full flex flex-col items-center justify-center pt-0.5 sm:pt-1">
                 <JarvisHolographicCore

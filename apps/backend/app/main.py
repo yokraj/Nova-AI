@@ -56,6 +56,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     kernel = resolve(RuntimeKernel)
     await kernel.boot()
 
+    # Start the durable Proactive Scheduler Service (non-blocking)
+    from app.ai.automation.proactive_scheduler import ProactiveSchedulerService
+    proactive_scheduler = ProactiveSchedulerService.get_instance()
+    await proactive_scheduler.start()
+
     # Log hardware-grounded GPU/VRAM placement diagnosis at startup
     import logging
     from app.inference.gpu_scheduler import diagnose_startup, recommended_default_model
@@ -66,6 +71,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     yield
     logger.info("server_shutdown_initiated")
+
+    # Gracefully stop the Proactive Scheduler Service
+    await proactive_scheduler.stop()
 
     # Gracefully stop the Runtime Kernel
     await kernel.shutdown()

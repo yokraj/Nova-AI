@@ -8,14 +8,14 @@ export const MainWorkspace: React.FC = () => {
   const isDashboard = location.pathname === '/' || location.pathname === '';
 
   return (
-    <main className="flex-1 min-w-0 h-full overflow-y-auto bg-[#02040a] relative">
+    <main className="flex-1 min-w-0 min-h-0 overflow-y-auto overflow-x-hidden bg-[#02040a] relative">
       <motion.div
         key={location.pathname}
         initial={{ opacity: 0, y: 6 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.2, ease: 'easeOut' }}
         className={cn(
-          'w-full h-full min-w-0',
+          'w-full min-h-full min-w-0',
           !isDashboard && 'p-4 sm:p-6 max-w-7xl mx-auto'
         )}
       >

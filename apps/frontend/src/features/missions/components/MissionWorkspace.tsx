@@ -11,6 +11,8 @@ import MissionDetailPanel from './MissionDetailPanel.js';
 import MissionCreateDialog from './MissionCreateDialog.js';
 import MissionApprovalGate from './MissionApprovalGate.js';
 import MissionReplanModal from './MissionReplanModal.js';
+import BrowserWorkflowPanel from './BrowserWorkflowPanel.js';
+import SchedulePanel from './SchedulePanel.js';
 
 export const MissionWorkspace: React.FC = () => {
   const [engine] = useState(new MockMissionEngine());
@@ -148,6 +150,12 @@ export const MissionWorkspace: React.FC = () => {
           <span>New Long-Running Mission</span>
         </button>
       </div>
+
+      {/* Browser Automation V2 Multi-Step Workflows (Live Backend) */}
+      <BrowserWorkflowPanel />
+
+      {/* Persistent Proactive Task Schedules (V2.5.4) */}
+      <SchedulePanel />
 
       {/* Mission Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">

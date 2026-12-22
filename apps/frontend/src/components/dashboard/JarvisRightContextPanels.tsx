@@ -56,7 +56,7 @@ export const JarvisRightContextPanels: React.FC<JarvisRightContextPanelsProps> =
     <aside
       className={cn(
         'transition-all duration-300 flex flex-col select-none shrink-0 z-20',
-        collapsed ? 'w-12' : 'w-80 lg:w-88',
+        collapsed ? 'w-12' : 'w-72 xl:w-80',
         className
       )}
     >

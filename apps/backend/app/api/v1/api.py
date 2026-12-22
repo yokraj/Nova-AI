@@ -85,6 +85,14 @@ router.include_router(audit_router)
 from app.api.v1.approvals_router import router as approvals_router
 router.include_router(approvals_router)
 
+# Mount browser automation v2 workflows endpoints
+from app.api.v1.browser_workflows_router import router as browser_workflows_router
+router.include_router(browser_workflows_router)
+
+# Mount persistent proactive schedule management endpoints (V2.5.1)
+from app.api.v1.schedules_router import router as schedules_router
+router.include_router(schedules_router)
+
 # Mount health monitoring endpoints
 from app.api.routers.health import router as health_router
 router.include_router(health_router)

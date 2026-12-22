@@ -2,7 +2,7 @@ import React from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { cn } from '@/utils/cn';
 import { NovaCoreState } from '../types/novaCore';
-import novaCoreImg from '@/assets/nova-core.png';
+import novaCoreImg from '@/assets/red-panda-core.jpg';
 
 interface NovaCoreProps {
   state?: NovaCoreState;

@@ -19,6 +19,7 @@ import {
 import { useThemeStore } from '@/stores/useThemeStore';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { cn } from '@/utils/cn';
+import redPandaImg from '@/assets/red-panda-core.jpg';
 
 interface TopNavigationProps {
   onToggleRightPanel?: () => void;
@@ -46,11 +47,12 @@ export const TopNavigation: React.FC<TopNavigationProps> = ({
   }, []);
 
   const navLinks = [
-    { to: '/', label: 'Command', icon: Terminal, exact: true },
+    { to: '/', label: 'Command Center', icon: Terminal, exact: true },
     { to: '/workflows', label: 'Workspace', icon: Layers },
     { to: '/agents', label: 'Agents', icon: Bot },
     { to: '/memory', label: 'Memory', icon: Brain },
     { to: '/devices', label: 'Devices', icon: Monitor },
+    { to: '/mission-control', label: 'Schedules', icon: Activity },
   ];
 
   return (
@@ -67,23 +69,23 @@ export const TopNavigation: React.FC<TopNavigationProps> = ({
           <Menu className="w-4 h-4" />
         </button>
 
-        {/* NOVA OS Logo with Holographic Arc */}
+        {/* NOVA OS Logo with Red Panda Identity */}
         <NavLink to="/" className="flex items-center space-x-2.5 group">
-          <div className="relative p-1.5 rounded-xl bg-cyan-500/10 border border-cyan-400/40 text-cyan-400 group-hover:border-cyan-300 group-hover:shadow-[0_0_20px_rgba(0,240,255,0.6)] transition-all shrink-0">
-            <Sparkles className="w-4 h-4 animate-pulse" />
+          <div className="relative w-8 h-8 rounded-xl overflow-hidden bg-cyan-500/10 border border-cyan-400/50 group-hover:border-cyan-300 group-hover:shadow-[0_0_20px_rgba(0,240,255,0.6)] transition-all shrink-0">
+            <img src={redPandaImg} alt="Nova Red Panda" className="w-full h-full object-cover" />
             <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-cyan-400 shadow-[0_0_8px_#00f0ff]" />
           </div>
           <div className="flex flex-col">
             <div className="flex items-center space-x-1">
-              <span className="font-extrabold text-sm tracking-widest bg-gradient-to-r from-cyan-300 via-sky-400 to-blue-500 bg-clip-text text-transparent group-hover:drop-shadow-[0_0_8px_rgba(0,240,255,0.7)] transition-all">
+              <span className="font-extrabold text-sm tracking-widest bg-gradient-to-r from-cyan-300 via-teal-300 to-sky-400 bg-clip-text text-transparent group-hover:drop-shadow-[0_0_8px_rgba(0,240,255,0.7)] transition-all">
                 NOVA
               </span>
               <span className="text-[10px] font-mono tracking-wider text-cyan-400/90 font-bold px-1 py-0.2 bg-cyan-500/10 rounded border border-cyan-500/30">
                 OS
               </span>
             </div>
-            <span className="text-[9px] font-mono tracking-widest text-slate-500 uppercase -mt-0.5 hidden sm:inline">
-              JARVIS ARCHITECTURE
+            <span className="text-[9px] font-mono tracking-widest text-slate-400 uppercase -mt-0.5 hidden sm:inline">
+              RED PANDA AI OS
             </span>
           </div>
         </NavLink>

@@ -47,6 +47,10 @@ from app.database.models.mission_checkpoint_model import (
 )
 from app.database.models.agent_model import AgentModel, AgentExecutionModel
 from app.database.models.audit_model import AuditEventModel
+from app.database.models.schedule_model import (
+    ScheduledTaskModel,
+    ScheduledTaskRunModel,
+)
 
 __all__ = [
     "UserStatus",
@@ -77,6 +81,8 @@ __all__ = [
     "AgentModel",
     "AgentExecutionModel",
     "AuditEventModel",
+    "ScheduledTaskModel",
+    "ScheduledTaskRunModel",
     "DashboardSnapshot",
     "SystemMetric",
     "ResourceMetric",

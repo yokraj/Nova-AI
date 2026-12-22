@@ -1,7 +1,7 @@
 import React from 'react';
 import { motion } from 'framer-motion';
 import { Sparkles, Code, Cpu, ShieldCheck } from 'lucide-react';
-import novaCoreImg from '@/assets/nova-core.png';
+import novaCoreImg from '@/assets/red-panda-core.jpg';
 
 interface ConversationEmptyStateProps {
   onSelectPrompt: (prompt: string) => void;

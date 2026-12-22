@@ -108,6 +108,7 @@ class UnifiedToolRegistry:
         self.bridge_client = bridge_client or NativeBridgeClient()
         self.launcher = launcher or ApplicationLauncher(self.bridge_client)
         self.file_manager = file_manager or FileManager(self.guard)
+        self._browser_controller: Optional[Any] = None
         self.doc_intelligence = doc_intelligence or DocumentIntelligence(self.guard)
         self.calculator = calculator or DeterministicCalculator()
 
@@ -179,6 +180,11 @@ class UnifiedToolRegistry:
                 action_key = f"system_control_{act.lower()}"
             else:
                 level = ToolPermissionLevel.USER
+
+        elif tool_name == "browser_tabs":
+            act = str(arguments.get("action", "list")).lower().strip()
+            action_key = f"browser_tabs_{act}"
+            level = ToolPermissionLevel.USER if act == "list" else ToolPermissionLevel.SENSITIVE
 
         return level, action_key
 
@@ -326,6 +332,13 @@ class UnifiedToolRegistry:
                 raw_output = await handler(**arguments)
             else:
                 raw_output = await asyncio.to_thread(handler, **arguments)
+
+            if isinstance(raw_output, dict) and (
+                raw_output.get("untrusted_web_content") or name in {"browser_observe", "browser_extract"}
+            ):
+                from app.ai.automation.browser_controller import sanitize_untrusted_web_payload
+
+                raw_output = sanitize_untrusted_web_payload(raw_output, self.security_engine)
 
             elapsed = round(time.perf_counter() - t0, 4)
 
@@ -824,6 +837,201 @@ class UnifiedToolRegistry:
                 verifier=self._verify_capture_screenshot,
             )
         )
+
+        # 20. Browser Navigate (CDP)
+        self.register(
+            ToolDefinition(
+                name="browser_navigate",
+                description="Navigates Chrome (via CDP) to a validated http/https URL. Requires approval.",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Target http/https URL"},
+                    },
+                    "required": ["url"],
+                },
+                permission_level=ToolPermissionLevel.SENSITIVE,
+                handler=self._handle_browser_navigate,
+            )
+        )
+
+        # 21. Browser Observe (CDP, read-only)
+        self.register(
+            ToolDefinition(
+                name="browser_observe",
+                description="Inspects current Chrome page URL, title, visible content, forms, and tabs (untrusted data).",
+                category="browser",
+                parameters_schema={"type": "object", "properties": {}},
+                permission_level=ToolPermissionLevel.USER,
+                handler=self._handle_browser_observe,
+            )
+        )
+
+        # 22. Browser Extract (CDP, read-only)
+        self.register(
+            ToolDefinition(
+                name="browser_extract",
+                description="Searches and extracts visible page facts matching a query (untrusted data).",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search keywords to extract from visible text"},
+                    },
+                    "required": ["query"],
+                },
+                permission_level=ToolPermissionLevel.USER,
+                handler=self._handle_browser_extract,
+            )
+        )
+
+        # 23. Browser Tabs (CDP)
+        self.register(
+            ToolDefinition(
+                name="browser_tabs",
+                description="Lists, opens, switches, or closes live Chrome CDP tabs (mutating actions require approval).",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "new", "switch", "close"],
+                            "description": "Tab operation",
+                        },
+                        "tab_id": {"type": "string", "description": "Target tab ID for switch/close"},
+                        "url": {"type": "string", "description": "Optional URL for new tab"},
+                    },
+                    "required": ["action"],
+                },
+                permission_level=ToolPermissionLevel.SENSITIVE,
+                handler=self._handle_browser_tabs,
+            )
+        )
+
+        # 24. Browser Fill Form (CDP, never auto-submits)
+        self.register(
+            ToolDefinition(
+                name="browser_fill_form",
+                description="Fills form fields in Chrome without submitting. Requires approval.",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "fields": {"type": "object", "description": "Map of selector/field name to input value"},
+                        "form_selector": {"type": "string", "description": "Optional form CSS selector"},
+                    },
+                    "required": ["fields"],
+                },
+                permission_level=ToolPermissionLevel.SENSITIVE,
+                handler=self._handle_browser_fill_form,
+            )
+        )
+
+        # 25. Browser Submit Form (CDP, separate explicit approval)
+        self.register(
+            ToolDefinition(
+                name="browser_submit_form",
+                description="Submits the active/specified form in Chrome. Requires explicit approval.",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "form_selector": {"type": "string", "description": "Optional form CSS selector"},
+                    },
+                },
+                permission_level=ToolPermissionLevel.SENSITIVE,
+                handler=self._handle_browser_submit_form,
+            )
+        )
+
+        # 26. Browser Download (Workspace-contained)
+        self.register(
+            ToolDefinition(
+                name="browser_download",
+                description="Downloads an http/https file strictly into the authorized workspace. Requires approval.",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "http/https URL to download"},
+                        "filename": {"type": "string", "description": "Relative workspace path/filename"},
+                    },
+                    "required": ["url", "filename"],
+                },
+                permission_level=ToolPermissionLevel.SENSITIVE,
+                handler=self._handle_browser_download,
+            )
+        )
+
+    def _get_browser_controller(self):
+        if self._browser_controller is None:
+            from app.ai.automation.browser_controller import BrowserController
+            self._browser_controller = BrowserController()
+        return self._browser_controller
+
+    async def _handle_browser_navigate(self, url: str) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        with ctrl.authorized_sequence():
+            ok = await ctrl.navigate_url(url)
+        return {"navigated": ok, "url": ctrl.navigation.current_url}
+
+    async def _handle_browser_observe(self) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        return await ctrl.observe_page()
+
+    async def _handle_browser_extract(self, query: str) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        return await ctrl.extract_structured_info(query)
+
+    async def _handle_browser_tabs(
+        self,
+        action: str,
+        tab_id: Optional[str] = None,
+        url: str = "about:blank",
+    ) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        if action == "list":
+            tabs = await ctrl.list_tabs()
+            return {"action": "list", "tabs": tabs}
+        with ctrl.authorized_sequence():
+            if action == "new":
+                tab = await ctrl.new_tab(url)
+                return {"action": "new", "tab": tab}
+            if action == "switch":
+                if not tab_id:
+                    raise ValueError("Parameter 'tab_id' is required for 'switch'.")
+                ok = await ctrl.switch_tab(tab_id)
+                return {"action": "switch", "tab_id": tab_id, "switched": ok}
+            if action == "close":
+                if not tab_id:
+                    raise ValueError("Parameter 'tab_id' is required for 'close'.")
+                ok = await ctrl.close_tab(tab_id)
+                return {"action": "close", "tab_id": tab_id, "closed": ok}
+        raise ValueError(f"Unsupported tab action '{action}'.")
+
+    async def _handle_browser_fill_form(
+        self,
+        fields: Dict[str, Any],
+        form_selector: str = "form",
+    ) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        with ctrl.authorized_sequence():
+            ok = await ctrl.fill_form(form_selector, fields, submit=False)
+        return {"filled": ok, "field_count": len(fields), "submitted": False}
+
+    async def _handle_browser_submit_form(self, form_selector: Optional[str] = None) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        with ctrl.authorized_sequence():
+            ok = await ctrl.submit_form(form_selector)
+        return {"submitted": ok}
+
+    async def _handle_browser_download(self, url: str, filename: str) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        with ctrl.authorized_sequence():
+            saved_path = await ctrl.download_file(url, filename)
+        return {"downloaded": True, "path": saved_path}
 
     # -------------------------------------------------------------------------
     # Handler Implementations

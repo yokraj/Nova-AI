@@ -11,7 +11,7 @@ import ResponseToolbar from './ResponseToolbar';
 import ToolActivity from './ToolActivity';
 import MissionActivity from './MissionActivity';
 import ApprovalActivity from './ApprovalActivity';
-import novaCoreImg from '@/assets/nova-core.png';
+import novaCoreImg from '@/assets/red-panda-core.jpg';
 
 interface NovaMessageProps {
   message: ConversationMessage;

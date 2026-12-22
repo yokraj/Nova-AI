@@ -85,7 +85,6 @@ class LocalSTTEngine(ISpeechRecognizer):
                 av.open = _safe_av_open
 
                 from faster_whisper import WhisperModel
-                import asyncio
 
                 def _run_whisper():
                     model = WhisperModel(target_model, device="cpu", compute_type="int8")

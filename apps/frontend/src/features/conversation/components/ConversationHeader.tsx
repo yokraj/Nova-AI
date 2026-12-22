@@ -1,7 +1,7 @@
 import React from 'react';
 import { Plus, History } from 'lucide-react';
 import { cn } from '@/utils/cn';
-import novaCoreImg from '@/assets/nova-core.png';
+import novaCoreImg from '@/assets/red-panda-core.jpg';
 
 interface ConversationHeaderProps {
   title: string;
