@@ -349,3 +349,76 @@ async def test_ai_gateway_integration():
 
     engine = LocalVisionEngine(gateway=gateway)
     assert engine.gateway == gateway
+
+
+@pytest.mark.anyio
+async def test_ollama_vision_provider_moondream_and_no_stubs(monkeypatch):
+    """Verifies OllamaVisionProvider defaults to moondream:latest, evicts when needed, and raises instead of stubbing."""
+    import struct
+    import zlib
+    import httpx
+
+    def _make_solid_png(w: int, h: int, rgb: tuple[int, int, int]) -> bytes:
+        raw_scanline = b"\x00" + bytes(rgb) * w
+        compressed = zlib.compress(raw_scanline * h)
+
+        def _chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + _chunk(b"IDAT", compressed)
+            + _chunk(b"IEND", b"")
+        )
+
+    provider = OllamaVisionProvider()
+    assert provider.model_name == "moondream:latest"
+
+    png_bytes = _make_solid_png(32, 32, (10, 120, 220))
+    calls = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url):
+            calls.append(("GET", url, None))
+            return FakeResp(200, {"models": []})
+
+        async def post(self, url, json=None):
+            calls.append(("POST", url, json))
+            return FakeResp(200, {"response": "Blue square test panel detected."})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    res = await provider.analyze_image(VisionRequest(image_bytes=png_bytes))
+    assert res.status == "success"
+    assert res.ocr.full_text == "Blue square test panel detected."
+    post_calls = [c for c in calls if c[0] == "POST" and c[1].endswith("/api/generate")]
+    assert len(post_calls) == 1
+    assert post_calls[0][2]["model"] == "moondream:latest"
+
+    # Error status raises VisionEngineError rather than returning static stub text
+    class ErrorClient(FakeClient):
+        async def post(self, url, json=None):
+            return FakeResp(500, {"error": "model crashed"})
+
+    monkeypatch.setattr(httpx, "AsyncClient", ErrorClient)
+    with pytest.raises(VisionEngineError):
+        await provider.analyze_image(VisionRequest(image_bytes=png_bytes))

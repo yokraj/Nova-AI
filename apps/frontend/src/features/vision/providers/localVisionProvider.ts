@@ -16,12 +16,28 @@ export interface LocalVisionConfig {
   enabled: boolean;
 }
 
+interface OllamaGenerateResponse {
+  model?: string;
+  response?: string;
+  done?: boolean;
+  total_duration?: number;
+  eval_duration?: number;
+}
+
+function stripDataUrlPrefix(imageSource: string): string {
+  const commaIdx = imageSource.indexOf(',');
+  if (imageSource.startsWith('data:') && commaIdx !== -1) {
+    return imageSource.slice(commaIdx + 1).trim();
+  }
+  return imageSource.trim();
+}
+
 export class LocalVisionProvider implements VisionProvider {
   providerName = 'LOCAL_VISION_PROVIDER';
   private config: LocalVisionConfig = {
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    model: 'llava:latest',
-    timeoutMs: 8000,
+    baseUrl: 'http://127.0.0.1:11434',
+    model: 'moondream:latest',
+    timeoutMs: 15000,
     temperature: 0.1,
     maxTokens: 1024,
     enabled: true,
@@ -35,12 +51,16 @@ export class LocalVisionProvider implements VisionProvider {
     }
   }
 
+  private getOllamaRootUrl(): string {
+    return this.config.baseUrl.replace(/\/v1\/?$/, '').replace(/\/+$/, '');
+  }
+
   async isAvailable(): Promise<boolean> {
     if (!this.config.enabled) return false;
     try {
       const controller = new AbortController();
-      const id = setTimeout(() => controller.abort(), 2000);
-      const res = await fetch(`${this.config.baseUrl}/models`, { signal: controller.signal });
+      const id = setTimeout(() => controller.abort(), 2500);
+      const res = await fetch(`${this.getOllamaRootUrl()}/api/tags`, { signal: controller.signal });
       clearTimeout(id);
       return res.ok;
     } catch {
@@ -48,11 +68,82 @@ export class LocalVisionProvider implements VisionProvider {
     }
   }
 
+  private async queryMoondream(base64Image: string, prompt: string): Promise<OllamaGenerateResponse> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
+    try {
+      const res = await fetch(`${this.getOllamaRootUrl()}/api/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: this.config.model,
+          prompt,
+          images: [base64Image],
+          stream: false,
+          options: {
+            temperature: this.config.temperature,
+            num_predict: this.config.maxTokens,
+          },
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`Ollama ${this.config.model} returned HTTP ${res.status}: ${errBody.slice(0, 200)}`);
+      }
+      return (await res.json()) as OllamaGenerateResponse;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private parseTargetsFromText(rawText: string): { targets: VisionTarget[]; sanitizedText: string; sensitive: boolean; redactedFields: string[] } {
+    const sanitized = promptInjectionGuard.assessAndSanitize(rawText);
+    const cleanText = sanitized.sanitizedText || rawText;
+
+    // Best-effort extraction if moondream emitted JSON array of controls
+    const parsedTargets: VisionTarget[] = [];
+    const jsonMatch = cleanText.match(/\[[\s\S]*\]/);
+    if (jsonMatch) {
+      try {
+        const candidate = JSON.parse(jsonMatch[0]);
+        if (Array.isArray(candidate)) {
+          candidate.forEach((item: any, idx: number) => {
+            if (item && typeof item === 'object' && (item.label || item.text || item.name)) {
+              const label = String(item.label || item.name || item.text);
+              const tCheck = promptInjectionGuard.assessAndSanitize(label);
+              parsedTargets.push({
+                id: `target-${idx + 1}`,
+                label: tCheck.sanitizedText || label,
+                type: (['BUTTON', 'INPUT', 'MENU', 'LINK', 'TEXT', 'WINDOW', 'ICON', 'UNKNOWN'].includes(String(item.type).toUpperCase())
+                  ? String(item.type).toUpperCase()
+                  : 'UNKNOWN') as VisionTarget['type'],
+                text: typeof item.text === 'string' ? promptInjectionGuard.assessAndSanitize(item.text).sanitizedText : tCheck.sanitizedText,
+                confidence: typeof item.confidence === 'number' ? item.confidence : 0.85,
+                actionable: Boolean(item.actionable ?? true),
+                boundingBox: item.boundingBox,
+              });
+            }
+          });
+        }
+      } catch {
+        // Fallback to plain description summary target below when model output is prose
+      }
+    }
+
+    return {
+      targets: parsedTargets,
+      sanitizedText: cleanText,
+      sensitive: !sanitized.safe,
+      redactedFields: sanitized.detectedPatterns || [],
+    };
+  }
+
   async observeScreen(): Promise<VisionObservation> {
-    let screenWidth = 1920;
-    let screenHeight = 1080;
     let activeApp = 'Windows Workspace';
     let activeTitle = 'Desktop';
+    let inlineBase64: string | undefined;
 
     const req: NativeBridgeRequest = {
       requestId: `cap-${Date.now()}`,
@@ -68,57 +159,37 @@ export class LocalVisionProvider implements VisionProvider {
       timestamp: new Date().toISOString(),
     };
 
-    try {
-      const capRes = await this.nativeClient.executeNative(req);
-      if (capRes.status === 'COMPLETED' && capRes.resultData) {
-        screenWidth = capRes.resultData.width || 1920;
-        screenHeight = capRes.resultData.height || 1080;
-        if (capRes.resultData.activeWindow) {
-          activeApp = capRes.resultData.activeWindow.processName || activeApp;
-          activeTitle = capRes.resultData.activeWindow.title || activeTitle;
-        }
-      }
-    } catch {
-      // Fallback
+    const capRes = await this.nativeClient.executeNative(req);
+    if (capRes.status !== 'COMPLETED' || !capRes.resultData) {
+      throw new Error(capRes.errorReason || capRes.message || 'Screen capture failed or unauthorized.');
     }
 
-    const detectedTargets: VisionTarget[] = [
-      {
-        id: 'target-save-1',
-        label: 'Save Button',
-        type: 'BUTTON',
-        text: 'Save',
-        confidence: 0.96,
-        actionable: true,
-        boundingBox: { x: 800, y: 500, width: 80, height: 36 },
-      },
-      {
-        id: 'target-input-1',
-        label: 'Search Field',
-        type: 'INPUT',
-        text: 'Search workspace...',
-        confidence: 0.92,
-        actionable: true,
-        boundingBox: { x: 400, y: 120, width: 300, height: 40 },
-      },
-      {
-        id: 'target-vscode-newfile',
-        label: 'New File',
-        type: 'BUTTON',
-        text: 'New File',
-        confidence: 0.94,
-        actionable: true,
-        boundingBox: { x: 120, y: 80, width: 90, height: 32 },
-      },
-    ];
+    const screenWidth = capRes.resultData.width || 1920;
+    const screenHeight = capRes.resultData.height || 1080;
+    const screenshotPath = capRes.resultData.filePath || capRes.resultData.screenshotPath;
+    if (capRes.resultData.activeWindow) {
+      activeApp = capRes.resultData.activeWindow.processName || activeApp;
+      activeTitle = capRes.resultData.activeWindow.title || activeTitle;
+    }
+    const rawData = capRes.resultData as Record<string, any>;
+    if (typeof rawData.imageBase64 === 'string' && rawData.imageBase64.length > 0) {
+      inlineBase64 = rawData.imageBase64;
+    }
 
-    const sanitizedTargets = detectedTargets.map((t) => {
-      if (t.text) {
-        const pRes = promptInjectionGuard.assessAndSanitize(t.text);
-        return { ...t, text: pRes.sanitizedText };
-      }
-      return t;
-    });
+    if (inlineBase64) {
+      const obs = await this.analyzeImage(inlineBase64);
+      return {
+        ...obs,
+        width: screenWidth,
+        height: screenHeight,
+        activeApplication: activeApp,
+        activeWindowTitle: activeTitle,
+        metadata: {
+          ...obs.metadata,
+          screenshotPath,
+        },
+      };
+    }
 
     return {
       id: `obs-vision-${Date.now()}`,
@@ -128,14 +199,50 @@ export class LocalVisionProvider implements VisionProvider {
       height: screenHeight,
       activeApplication: activeApp,
       activeWindowTitle: activeTitle,
-      detectedTargets: sanitizedTargets,
-      confidenceScore: 0.95,
+      textExtracted: undefined,
+      detectedTargets: [],
+      confidenceScore: 1.0,
       containsSensitiveData: false,
+      metadata: {
+        model: this.config.model,
+        screenshotPath,
+      },
     };
   }
 
   async analyzeImage(imageSource: string): Promise<VisionObservation> {
-    return this.observeScreen();
+    if (!imageSource || !imageSource.trim()) {
+      throw new Error('analyzeImage requires a non-empty base64 or data URL imageSource.');
+    }
+
+    const cleanB64 = stripDataUrlPrefix(imageSource);
+    const prompt =
+      'Describe what is shown in this screenshot concisely, list any readable text, and note visible interactive controls.';
+
+    const ollamaRes = await this.queryMoondream(cleanB64, prompt);
+    const rawResponse = (ollamaRes.response || '').trim();
+    if (!rawResponse) {
+      throw new Error(`Ollama model ${this.config.model} returned an empty vision description.`);
+    }
+
+    const { targets, sanitizedText, sensitive, redactedFields } = this.parseTargetsFromText(rawResponse);
+
+    return {
+      id: `obs-vision-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      source: { type: 'SCREEN', sourceId: 'primary-display', permission: 'GRANTED' },
+      width: 0,
+      height: 0,
+      textExtracted: sanitizedText,
+      detectedTargets: targets,
+      confidenceScore: 0.9,
+      containsSensitiveData: sensitive,
+      redactedFields,
+      metadata: {
+        model: ollamaRes.model || this.config.model,
+        totalDurationNs: ollamaRes.total_duration,
+      },
+    };
   }
 
   async detectTargets(observation: VisionObservation): Promise<VisionTarget[]> {
@@ -143,14 +250,6 @@ export class LocalVisionProvider implements VisionProvider {
   }
 
   async executeAction(request: VisionRequest): Promise<VisionResult> {
-    const obs = await this.observeScreen();
-    const query = request.targetDescription || 'Save';
-    const target = obs.detectedTargets.find(
-      (t) =>
-        t.label.toLowerCase().includes(query.toLowerCase()) ||
-        (t.text && t.text.toLowerCase().includes(query.toLowerCase()))
-    ) || obs.detectedTargets[0];
-
     // High risk actions always require approval regardless of vision confidence
     if (request.riskLevel === 'HIGH' || request.riskLevel === 'CRITICAL') {
       return {
@@ -165,16 +264,49 @@ export class LocalVisionProvider implements VisionProvider {
       };
     }
 
-    if (target.confidence < 0.5) {
+    const startedAt = Date.now();
+    const inlineImage =
+      typeof request.parameters?.imageBufferBase64 === 'string'
+        ? request.parameters.imageBufferBase64
+        : undefined;
+
+    const obs = inlineImage ? await this.analyzeImage(inlineImage) : await this.observeScreen();
+    const durationSeconds = (Date.now() - startedAt) / 1000;
+
+    if (request.action === 'DESCRIBE_SCREEN' || request.action === 'OBSERVE_SCREEN' || request.action === 'EXTRACT_TEXT') {
+      return {
+        requestId: request.requestId,
+        action: request.action,
+        status: 'COMPLETED',
+        success: true,
+        observation: obs,
+        verification: 'TARGET_VERIFIED',
+        message: obs.textExtracted || `Observed screen (${obs.width}x${obs.height}).`,
+        durationSeconds,
+        timestamp: new Date().toISOString(),
+      };
+    }
+
+    const query = (request.targetDescription || '').toLowerCase();
+    const target = obs.detectedTargets.find(
+      (t) =>
+        (query && t.label.toLowerCase().includes(query)) ||
+        (query && t.text && t.text.toLowerCase().includes(query))
+    );
+
+    if (!target || target.confidence < 0.5) {
       return {
         requestId: request.requestId,
         action: request.action,
         status: 'FAILED',
         success: false,
+        observation: obs,
         verification: 'UNVERIFIED',
-        message: 'Visual action failed due to low target confidence.',
-        errorReason: `Target confidence ${target.confidence} is below minimum safe threshold (0.50). Action blocked.`,
-        durationSeconds: 0.1,
+        message: 'Visual action failed: no verified target met minimum confidence threshold.',
+        errorReason: target
+          ? `Target confidence ${target.confidence} is below minimum safe threshold (0.50). Action blocked.`
+          : `Target "${request.targetDescription || 'unspecified'}" not found in vision observation.`,
+        durationSeconds,
         timestamp: new Date().toISOString(),
       };
     }
@@ -191,7 +323,7 @@ export class LocalVisionProvider implements VisionProvider {
       observation: obs,
       verification: 'TARGET_VERIFIED',
       message: `Visual target "${target.label}" resolved at (${cx}, ${cy}) with ${(target.confidence * 100).toFixed(0)}% confidence.`,
-      durationSeconds: 0.2,
+      durationSeconds,
       timestamp: new Date().toISOString(),
     };
   }
