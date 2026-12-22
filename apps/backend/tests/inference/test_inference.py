@@ -71,7 +71,7 @@ def test_model_selection_and_routing():
 
     route_res = router.route_request("Fix Python memory leak in backend server")
     assert route_res["task_category"] in ["Coding", "Debugging", "Programming"]
-    assert route_res["selected_model"] in ["llama3.1:70b", "llama3.2", "qwen3:8b"]
+    assert route_res["selected_model"] in ["llama3.1:70b", "llama3.2", "qwen3:4b", "qwen3:8b"]
 
 
 def test_gpu_scheduler_and_request_queue():
@@ -87,6 +87,49 @@ def test_gpu_scheduler_and_request_queue():
     assert queue.queue_size == 1
     assert queue.cancel_request("req-001") is True
     assert queue.queue_size == 0
+
+
+def test_gpu_scheduler_hardware_truth_and_eviction():
+    """Verify placement classification, priority eviction, and chat-only default recommendation."""
+    from unittest.mock import patch
+    from app.inference.gpu_scheduler import (
+        GPUInfo,
+        MODEL_REGISTRY,
+        ModelSpec,
+        Placement,
+        RAMInfo,
+        classify_placement,
+        diagnose_startup,
+        plan_eviction,
+        query_gpu,
+        recommended_default_model,
+    )
+
+    gpu = GPUInfo(gpu_id=0, device_name="NVIDIA GeForce RTX 3050 6GB Laptop GPU", vram_total_mb=6144, vram_free_mb=4493)
+    ram = RAMInfo(total_mb=16066, available_mb=4760)
+    by_name = {m.name: m for m in MODEL_REGISTRY}
+
+    assert classify_placement(by_name["qwen3:4b"], gpu, ram) == Placement.VRAM
+    assert classify_placement(by_name["moondream:latest"], gpu, ram) == Placement.VRAM
+    assert classify_placement(by_name["qwen3:8b"], gpu, ram) != Placement.VRAM
+    assert recommended_default_model(gpu, ram) == "qwen3:4b"
+
+    # When nvidia-smi is unavailable, fall back cleanly to RTX 3050 6GB (never RTX 4090)
+    with patch("app.inference.gpu_scheduler.subprocess.run", side_effect=FileNotFoundError("no nvidia-smi")):
+        fb = query_gpu()
+    assert len(fb) == 1
+    assert "4090" not in fb[0].device_name
+    assert fb[0].vram_total_mb == 6144
+
+    # Priority eviction evicts lowest-priority (highest priority integer) first
+    tight_gpu = GPUInfo(gpu_id=0, device_name="RTX 3050 6GB", vram_total_mb=6144, vram_free_mb=1200)
+    loaded = [by_name["nomic-embed-text:latest"], by_name["moondream:latest"], by_name["qwen3:8b"]]
+    evicted = plan_eviction(by_name["qwen3:4b"], loaded, tight_gpu)
+    assert evicted == ["qwen3:8b"]
+
+    report = diagnose_startup(gpu, ram)
+    assert "RTX 3050 6GB" in report
+    assert "Recommended default: qwen3:4b" in report
 
 
 def test_context_window_and_streaming():

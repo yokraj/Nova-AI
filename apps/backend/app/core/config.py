@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     DB_ECHO: bool = False
 
     # AI Gateway Settings
-    AI_DEFAULT_MODEL: str = "qwen3:8b"
+    AI_DEFAULT_MODEL: str = "qwen3:4b"
     AI_MAX_RETRIES: int = 3
     AI_TIMEOUT_SECONDS: float = 60.0
 

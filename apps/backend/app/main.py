@@ -56,6 +56,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     kernel = resolve(RuntimeKernel)
     await kernel.boot()
 
+    # Log hardware-grounded GPU/VRAM placement diagnosis at startup
+    import logging
+    from app.inference.gpu_scheduler import diagnose_startup, recommended_default_model
+
+    gpu_logger = logging.getLogger("nova.gpu")
+    gpu_logger.info("GPU startup diagnosis:\n%s", diagnose_startup())
+    gpu_logger.info("Recommended default interactive model: %s", recommended_default_model())
+
     yield
     logger.info("server_shutdown_initiated")
 
