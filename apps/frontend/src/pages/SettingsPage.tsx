@@ -1,5 +1,6 @@
 import React from 'react';
 import { Settings } from 'lucide-react';
+import { KeyboardShortcutsSection } from '@/features/settings/components/KeyboardShortcutsSection';
 
 export const SettingsPage: React.FC = () => {
   return (
@@ -12,11 +13,13 @@ export const SettingsPage: React.FC = () => {
           <div>
             <h1 className="text-2xl font-bold text-slate-100">System Preferences & Security</h1>
             <p className="text-sm text-slate-400">
-              RBAC permissions, workspace configurations, and theme customization
+              RBAC permissions, workspace configurations, keyboard shortcuts, and theme customization
             </p>
           </div>
         </div>
       </div>
+
+      <KeyboardShortcutsSection />
     </div>
   );
 };

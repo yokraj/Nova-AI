@@ -1,0 +1,17 @@
+{
+  "name": "@nova-ai/desktop",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Nova AI Electron Desktop Shell",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "tsc -p tsconfig.json && electron .",
+    "test": "node --test dist/shortcutManager.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.7",
+    "electron": "^35.0.0",
+    "typescript": "~5.7.2"
+  }
+}

@@ -1,27 +1,26 @@
-import React, { useState } from 'react';
-import { NavLink } from 'react-router-dom';
-import { motion, AnimatePresence } from 'framer-motion';
+import React, { useEffect, useState } from 'react';
+import { NavLink, useNavigate } from 'react-router-dom';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
-  Sparkles,
-  MessageSquare,
-  Monitor,
+  Bell,
   Bot,
   Brain,
-  Cpu,
-  BarChart3,
-  Settings,
-  ChevronRight,
+  CalendarClock,
   ChevronLeft,
-  X,
+  ChevronRight,
+  Cpu,
   Layers,
-  Terminal,
-  Rocket,
-  Zap,
-  BookOpen,
-  FolderGit2,
-  Mic,
-  Clock,
+  MessageSquare,
+  Monitor,
+  Plus,
+  Settings,
+  Sparkles,
+  Wrench,
+  X,
 } from 'lucide-react';
+import redPandaImg from '@/assets/red-panda-core.jpg';
+import { conversationApiService } from '@/services/api/conversationApiService';
+import { useAuthStore } from '@/stores/useAuthStore';
 import { cn } from '@/utils/cn';
 
 interface SidebarProps {
@@ -31,13 +30,30 @@ interface SidebarProps {
   onCloseMobile?: () => void;
 }
 
-interface RailItem {
+interface NavItem {
   to: string;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   exact?: boolean;
-  badge?: string;
 }
+
+interface RecentConversation {
+  id: string;
+  title: string;
+}
+
+const NAV_ITEMS: NavItem[] = [
+  { to: '/', label: 'Home / Chat', icon: MessageSquare, exact: true },
+  { to: '/computer-control', label: 'Computer Use', icon: Monitor },
+  { to: '/agents', label: 'Agents', icon: Bot },
+  { to: '/workflows', label: 'Workflows', icon: Layers },
+  { to: '/schedules', label: 'Schedules', icon: CalendarClock },
+  { to: '/notifications', label: 'Notifications', icon: Bell },
+  { to: '/memory', label: 'Memory', icon: Brain },
+  { to: '/devices', label: 'Devices', icon: Cpu },
+  { to: '/capabilities', label: 'Capabilities', icon: Wrench },
+  { to: '/settings', label: 'Settings', icon: Settings },
+];
 
 export const Sidebar: React.FC<SidebarProps> = ({
   collapsed,
@@ -45,213 +61,232 @@ export const Sidebar: React.FC<SidebarProps> = ({
   mobileOpen = false,
   onCloseMobile,
 }) => {
-  const [hoveredItem, setHoveredItem] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const { user } = useAuthStore();
+  const [recentConversations, setRecentConversations] = useState<RecentConversation[]>([]);
 
-  // Primary OS Navigation Rail Items
-  const primaryRailItems: RailItem[] = [
-    { to: '/', label: 'Command Center', icon: Sparkles, exact: true },
-    { to: '/workflows', label: 'Workspace', icon: Layers },
-    { to: '/agents', label: 'Agents', icon: Bot, badge: 'Auto' },
-    { to: '/memory', label: 'Memory', icon: Brain },
-    { to: '/devices', label: 'Devices', icon: Cpu },
-    { to: '/mission-control', label: 'Browser & Schedules', icon: Rocket },
-    { to: '/analytics', label: 'Activity History', icon: BarChart3 },
-    { to: '/settings', label: 'Settings', icon: Settings },
-  ];
+  useEffect(() => {
+    let mounted = true;
+    async function fetchRecent() {
+      try {
+        const list = await conversationApiService.listConversations();
+        if (mounted && Array.isArray(list)) {
+          setRecentConversations(
+            list.slice(0, 6).map((c) => ({ id: c.id, title: c.title || 'Untitled Conversation' }))
+          );
+        }
+      } catch {
+        // Backend offline or unauthenticated; keep empty rather than injecting mock data
+        if (mounted) setRecentConversations([]);
+      }
+    }
+    void fetchRecent();
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
-  // Secondary capabilities preserved in mobile drawer
-  const secondaryItems: RailItem[] = [
-    { to: '/chat', label: 'Intelligence / Chat', icon: MessageSquare },
-    { to: '/computer-control', label: 'Approvals & Control', icon: Monitor },
-    { to: '/skills', label: 'Skills', icon: Zap },
-    { to: '/terminal', label: 'Terminal', icon: Terminal },
-    { to: '/voice', label: 'Voice Center', icon: Mic },
-    { to: '/knowledge', label: 'Knowledge Graph', icon: BookOpen },
-    { to: '/repositories', label: 'Repositories', icon: FolderGit2 },
-    { to: '/automation', label: 'Automation', icon: Clock },
-  ];
+  const handleNewConversation = (isMobile = false) => {
+    window.dispatchEvent(new CustomEvent('nova:new-conversation'));
+    navigate('/');
+    if (isMobile) onCloseMobile?.();
+  };
 
-  const renderNavList = (items: RailItem[], isMobile = false) => (
-    <div className="space-y-1.5 w-full flex flex-col items-center">
-      {items.map((item) => {
+  const handleSelectConversation = (convId: string, isMobile = false) => {
+    window.dispatchEvent(new CustomEvent('nova:select-conversation', { detail: { id: convId } }));
+    navigate('/');
+    if (isMobile) onCloseMobile?.();
+  };
+
+  const renderLinks = (isCollapsed: boolean, isMobile = false) => (
+    <nav aria-label="Primary Navigation" className="space-y-1">
+      {NAV_ITEMS.map((item) => {
         const Icon = item.icon;
         return (
-          <div
+          <NavLink
             key={item.to}
-            className="relative w-full flex justify-center"
-            onMouseEnter={() => !isMobile && setHoveredItem(item.label)}
-            onMouseLeave={() => !isMobile && setHoveredItem(null)}
+            to={item.to}
+            end={item.exact}
+            onClick={isMobile ? onCloseMobile : undefined}
+            title={isCollapsed ? item.label : undefined}
+            className={({ isActive }) =>
+              cn(
+                'flex items-center rounded-xl transition-all duration-150 cursor-pointer text-sm',
+                isCollapsed ? 'justify-center p-2.5' : 'px-3 py-2 space-x-3',
+                isActive
+                  ? 'bg-orange-500/15 text-orange-300 border border-orange-500/30 font-medium'
+                  : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04] border border-transparent'
+              )
+            }
           >
-            <NavLink
-              to={item.to}
-              end={item.exact}
-              onClick={isMobile ? onCloseMobile : undefined}
-              className={({ isActive }) =>
-                cn(
-                  'w-11 h-11 rounded-xl flex items-center justify-center transition-all duration-200 relative group cursor-pointer',
-                  isActive
-                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-400/50 shadow-[0_0_15px_rgba(0,240,255,0.3)]'
-                    : 'text-slate-400 hover:text-cyan-300 hover:bg-slate-900/80 border border-transparent hover:border-cyan-500/30'
-                )
-              }
-              aria-label={item.label}
-            >
-              {({ isActive }) => (
-                <>
-                  <Icon className={cn('w-5 h-5 transition-transform group-hover:scale-110', isActive && 'text-cyan-300')} />
-                  
-                  {/* Left Active Glow Beam */}
-                  {isActive && (
-                    <span className="absolute -left-2 top-1.5 bottom-1.5 w-1 bg-cyan-400 rounded-r shadow-[0_0_8px_#00f0ff]" />
-                  )}
-
-                  {/* Optional Micro Badge */}
-                  {item.badge && !isActive && (
-                    <span className="absolute -top-1 -right-1 text-[8px] font-mono px-1 py-0.2 bg-cyan-950 text-cyan-400 rounded border border-cyan-500/40">
-                      {item.badge}
-                    </span>
-                  )}
-                </>
-              )}
-            </NavLink>
-
-            {/* Futuristic Holographic Hover Tooltip for Rail */}
-            {!isMobile && hoveredItem === item.label && (
-              <div className="absolute left-14 top-1/2 -translate-y-1/2 z-50 pointer-events-none whitespace-nowrap">
-                <motion.div
-                  initial={{ opacity: 0, x: -6 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-950/95 border border-cyan-500/40 text-cyan-300 text-xs font-mono tracking-wider shadow-[0_0_15px_rgba(0,0,0,0.8),0_0_10px_rgba(0,240,255,0.2)] flex items-center space-x-1.5"
-                >
-                  <span className="w-1 h-1 rounded-full bg-cyan-400 animate-ping" />
-                  <span>{item.label}</span>
-                </motion.div>
-              </div>
-            )}
-          </div>
+            <Icon className="w-4 h-4 shrink-0" />
+            {!isCollapsed && <span className="truncate">{item.label}</span>}
+          </NavLink>
         );
       })}
-    </div>
+    </nav>
   );
 
   return (
     <>
-      {/* 1. Desktop Slim Icon Rail */}
-      <aside className="hidden md:flex flex-col items-center justify-between py-4 w-16 border-r border-cyan-500/20 bg-[#02040a]/90 backdrop-blur-2xl z-20 shrink-0 h-full overflow-y-auto no-scrollbar select-none">
-        {/* Top Primary Icons */}
-        <div className="w-full flex flex-col items-center space-y-4">
-          <div className="w-6 h-[1px] bg-cyan-500/30 mb-1" />
-          {renderNavList(primaryRailItems)}
+      {/* Desktop Collapsible Sidebar */}
+      <aside
+        className={cn(
+          'hidden md:flex flex-col border-r border-white/[0.08] bg-[#0e1017]/95 backdrop-blur-xl transition-all duration-200 shrink-0 h-full select-none',
+          collapsed ? 'w-16' : 'w-64'
+        )}
+      >
+        {/* Top Brand + Collapse */}
+        <div
+          className={cn(
+            'p-3 border-b border-white/[0.06] flex items-center',
+            collapsed ? 'justify-center' : 'justify-between'
+          )}
+        >
+          {!collapsed && (
+            <NavLink to="/" className="flex items-center space-x-2.5 min-w-0">
+              <img
+                src={redPandaImg}
+                alt="Nova Red Panda"
+                className="w-8 h-8 rounded-xl object-cover border border-orange-400/40 shrink-0"
+              />
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-slate-100 tracking-tight truncate">
+                  Nova AI
+                </div>
+                <div className="text-[11px] text-orange-400/80 truncate">Personal Companion</div>
+              </div>
+            </NavLink>
+          )}
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] cursor-pointer"
+          >
+            {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+          </button>
         </div>
 
-        {/* Bottom Tool Link / Subsystems Toggle */}
-        <div className="w-full flex flex-col items-center space-y-3 pt-3 border-t border-cyan-500/20">
-          <NavLink
-            to="/workflows"
-            title="Advanced Workspaces & Subsystems"
-            className="w-10 h-10 rounded-xl flex items-center justify-center text-slate-400 hover:text-cyan-300 hover:bg-slate-900 border border-transparent hover:border-cyan-500/30 transition-all cursor-pointer"
+        {/* New Conversation Button */}
+        <div className="p-3">
+          <button
+            type="button"
+            onClick={() => handleNewConversation(false)}
+            className={cn(
+              'w-full flex items-center justify-center rounded-xl bg-orange-500 hover:bg-orange-400 text-slate-950 font-semibold text-xs transition-colors cursor-pointer shadow-sm',
+              collapsed ? 'p-2.5' : 'px-3 py-2.5 space-x-2'
+            )}
+            title="New Conversation"
           >
-            <Layers className="w-4 h-4 text-cyan-400/80" />
+            <Plus className="w-4 h-4 shrink-0" />
+            {!collapsed && <span>New Conversation</span>}
+          </button>
+        </div>
+
+        {/* Scrollable Navigation + Recent Conversations */}
+        <div className="flex-1 overflow-y-auto px-2.5 pb-4 space-y-5 no-scrollbar">
+          {renderLinks(collapsed, false)}
+
+          {!collapsed && (
+            <div className="pt-3 border-t border-white/[0.06] space-y-2">
+              <div className="px-2 text-[11px] font-medium text-slate-500 uppercase tracking-wider">
+                Recent Conversations
+              </div>
+              {recentConversations.length === 0 ? (
+                <div className="px-2 text-xs text-slate-500">No recent conversations yet.</div>
+              ) : (
+                <div className="space-y-1">
+                  {recentConversations.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => handleSelectConversation(c.id, false)}
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-slate-100 hover:bg-white/[0.04] truncate cursor-pointer"
+                    >
+                      {c.title}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Profile & Settings Footer */}
+        <div className="p-3 border-t border-white/[0.06]">
+          <NavLink
+            to="/settings"
+            className={cn(
+              'flex items-center rounded-xl p-1.5 hover:bg-white/[0.04] transition-colors',
+              collapsed ? 'justify-center' : 'space-x-2.5'
+            )}
+          >
+            <div className="w-8 h-8 rounded-full bg-white/[0.06] border border-white/10 flex items-center justify-center text-xs font-semibold text-orange-300 shrink-0">
+              {(user?.name || 'N').slice(0, 1).toUpperCase()}
+            </div>
+            {!collapsed && (
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-medium text-slate-200 truncate">
+                  {user?.name || 'Local User'}
+                </div>
+                <div className="text-[11px] text-slate-500 truncate">Preferences &amp; Security</div>
+              </div>
+            )}
           </NavLink>
         </div>
       </aside>
 
-      {/* 2. Mobile Drawer with Complete Navigation List */}
+      {/* Mobile Slide-Over Drawer */}
       <AnimatePresence>
         {mobileOpen && (
           <div className="fixed inset-0 z-50 md:hidden flex">
-            {/* Backdrop */}
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={onCloseMobile}
-              className="fixed inset-0 bg-black/80 backdrop-blur-md"
+              className="fixed inset-0 bg-black/75 backdrop-blur-sm"
             />
-
-            {/* Slide-out Drawer */}
             <motion.div
               initial={{ x: -280 }}
               animate={{ x: 0 }}
               exit={{ x: -280 }}
-              transition={{ type: 'spring', damping: 25, stiffness: 220 }}
-              className="relative w-72 max-w-[85vw] h-full bg-[#02040a] border-r border-cyan-500/30 shadow-2xl flex flex-col z-10 p-4 overflow-y-auto"
+              transition={{ type: 'spring', damping: 26, stiffness: 240 }}
+              className="relative w-72 max-w-[85vw] h-full bg-[#0e1017] border-r border-white/[0.08] flex flex-col z-10 p-4 overflow-y-auto"
             >
-              {/* Drawer Header */}
-              <div className="pb-4 border-b border-cyan-500/20 flex items-center justify-between mb-4">
-                <div className="flex items-center space-x-2">
-                  <div className="p-1.5 rounded-lg bg-cyan-500/10 text-cyan-400 border border-cyan-500/40">
-                    <Sparkles className="w-4 h-4" />
-                  </div>
-                  <span className="font-mono font-bold text-cyan-300 text-sm tracking-wider">
-                    NOVA OS NAVIGATION
+              <div className="flex items-center justify-between pb-3 mb-3 border-b border-white/[0.08]">
+                <div className="flex items-center space-x-2.5">
+                  <img
+                    src={redPandaImg}
+                    alt="Nova Red Panda"
+                    className="w-8 h-8 rounded-xl object-cover border border-orange-400/40"
+                  />
+                  <span className="font-semibold text-sm text-slate-100 flex items-center space-x-1">
+                    <span>Nova AI</span>
+                    <Sparkles className="w-3.5 h-3.5 text-orange-400" />
                   </span>
                 </div>
                 <button
+                  type="button"
                   onClick={onCloseMobile}
-                  className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-100 cursor-pointer"
-                  aria-label="Close menu"
+                  aria-label="Close navigation menu"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              {/* Primary Rail Links in Mobile */}
-              <div className="space-y-1 mb-6">
-                <span className="text-[10px] font-mono tracking-widest text-cyan-400/70 uppercase px-2 mb-1 block">
-                  Core Subsystems
-                </span>
-                {primaryRailItems.map((item) => {
-                  const Icon = item.icon;
-                  return (
-                    <NavLink
-                      key={item.to}
-                      to={item.to}
-                      end={item.exact}
-                      onClick={onCloseMobile}
-                      className={({ isActive }) =>
-                        cn(
-                          'flex items-center space-x-3 px-3 py-2 rounded-xl text-xs font-mono tracking-wider transition-all cursor-pointer',
-                          isActive
-                            ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold'
-                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
-                        )
-                      }
-                    >
-                      <Icon className="w-4 h-4 text-cyan-400" />
-                      <span>{item.label}</span>
-                    </NavLink>
-                  );
-                })}
-              </div>
+              <button
+                type="button"
+                onClick={() => handleNewConversation(true)}
+                className="w-full mb-4 flex items-center justify-center space-x-2 px-3 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-400 text-slate-950 font-semibold text-xs cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>New Conversation</span>
+              </button>
 
-              {/* Secondary Subsystem Links */}
-              <div className="space-y-1 border-t border-cyan-500/20 pt-4">
-                <span className="text-[10px] font-mono tracking-widest text-cyan-400/70 uppercase px-2 mb-1 block">
-                  Advanced Workspaces
-                </span>
-                {secondaryItems.map((item) => {
-                  const Icon = item.icon;
-                  return (
-                    <NavLink
-                      key={item.to}
-                      to={item.to}
-                      onClick={onCloseMobile}
-                      className={({ isActive }) =>
-                        cn(
-                          'flex items-center space-x-3 px-3 py-2 rounded-xl text-xs font-mono tracking-wider transition-all cursor-pointer',
-                          isActive
-                            ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold'
-                            : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'
-                        )
-                      }
-                    >
-                      <Icon className="w-4 h-4 text-cyan-400/80" />
-                      <span>{item.label}</span>
-                    </NavLink>
-                  );
-                })}
-              </div>
+              {renderLinks(false, true)}
             </motion.div>
           </div>
         )}

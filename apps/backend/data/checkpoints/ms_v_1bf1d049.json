@@ -1,0 +1,28 @@
+{
+  "checkpoint_id": "chk_ebc0515e52",
+  "mission_id": "ms_v_1bf1d049",
+  "goal": "summarize today's PDF and email to John",
+  "completed_step_ids": [
+    "step_f97b29f4"
+  ],
+  "step_outputs": {
+    "step_f97b29f4": {
+      "summary": "Summary of 'document.pdf': Standard document with technical specifications.",
+      "page_count": 5
+    }
+  },
+  "shared_context": {
+    "shared": {
+      "summary": "Summary of 'document.pdf': Standard document with technical specifications.",
+      "page_count": 5
+    },
+    "step_outputs": {
+      "step_f97b29f4": {
+        "summary": "Summary of 'document.pdf': Standard document with technical specifications.",
+        "page_count": 5
+      }
+    }
+  },
+  "state": "paused",
+  "timestamp": "2026-12-22T08:25:51.018679"
+}

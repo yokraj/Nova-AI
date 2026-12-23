@@ -1,0 +1,14 @@
+{
+  "checkpoint_id": "chk_dbcf5bb3e1",
+  "mission_id": "chk_test_01",
+  "goal": "Test checkpointing",
+  "completed_step_ids": [
+    "s1"
+  ],
+  "step_outputs": {},
+  "shared_context": {
+    "test_key": "val"
+  },
+  "state": "pending",
+  "timestamp": "2026-12-21T14:51:10.713012"
+}

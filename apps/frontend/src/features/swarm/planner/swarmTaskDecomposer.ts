@@ -58,7 +58,7 @@ export class SwarmTaskDecomposer {
         state: 'DEPENDENCY_BLOCKED',
         priority: 'NORMAL',
         toolName: 'filesystem.create_directory',
-        toolArguments: { path: 'c:\\Projects\\Nova-AI\\apps\\frontend\\.nova_swarm_workspace' },
+        toolArguments: { path: 'data/swarm_workspace' },
         dependencies: [t1Id],
       });
       dependencies.push({ taskId: t2Id, dependsOnTaskId: t1Id });
@@ -75,7 +75,7 @@ export class SwarmTaskDecomposer {
         priority: 'NORMAL',
         toolName: 'filesystem.write_file',
         toolArguments: {
-          path: 'c:\\Projects\\Nova-AI\\apps\\frontend\\.nova_swarm_workspace\\README.txt',
+          path: 'data/swarm_workspace/README.txt',
           content: 'Nova AI Multi-Agent Swarm Workspace Initialized Successfully.',
         },
         dependencies: [t2Id],
@@ -111,7 +111,7 @@ export class SwarmTaskDecomposer {
       state: 'DEPENDENCY_BLOCKED',
       priority: 'HIGH',
       toolName: 'filesystem.read_file',
-      toolArguments: { path: 'c:\\Projects\\Nova-AI\\apps\\frontend\\.nova_swarm_workspace\\README.txt' },
+      toolArguments: { path: 'data/swarm_workspace/README.txt' },
       dependencies: upstreamIds,
     });
 
