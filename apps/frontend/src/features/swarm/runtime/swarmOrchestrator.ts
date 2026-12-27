@@ -7,9 +7,54 @@ import { SwarmConflictResolver } from '../coordination/swarmConflictResolver';
 import { SwarmContextStore } from '../context/swarmContextStore';
 import { SwarmRecoveryManager } from '../recovery/swarmRecoveryManager';
 import { SwarmSynthesizer } from '../synthesis/swarmSynthesizer';
-import { ToolExecutor } from '../../ai-runtime/tool-router/toolExecutor';
+import { ApprovalTokenProvider, ToolExecutor } from '../../ai-runtime/tool-router/toolExecutor';
 import { ToolPermissionGuard } from '../../ai-runtime/security/toolPermissionGuard';
 import { ExecutionBudget } from '../../ai-runtime/security/executionBudget';
+
+export interface SwarmApprovalRequest {
+  taskId: string;
+  title: string;
+  toolName: string;
+  toolArguments: Record<string, any>;
+  reason: string;
+  agentId: string;
+  agentName: string;
+}
+
+export interface SwarmApprovalDecision {
+  approved: boolean;
+  reason?: string;
+}
+
+export type SwarmApprovalHandler = (
+  request: SwarmApprovalRequest
+) => Promise<SwarmApprovalDecision>;
+
+export interface SwarmOrchestratorOptions {
+  approvalHandler?: SwarmApprovalHandler;
+  approvalTimeoutMs?: number;
+  maxTaskRetries?: number;
+}
+
+const DEFAULT_MAX_TASK_RETRIES = 2;
+const DEFAULT_APPROVAL_TIMEOUT_MS = 60_000;
+
+export const SWARM_TOOL_RISK_POLICY: Record<string, 'LOW' | 'HIGH'> = {
+  'system.get_info': 'LOW',
+  'system.process_list': 'LOW',
+  'filesystem.read_file': 'LOW',
+  'filesystem.create_directory': 'HIGH',
+  'filesystem.create_file': 'HIGH',
+  'filesystem.write_file': 'HIGH',
+};
+
+export function getSwarmToolRiskLevel(toolName: string): 'LOW' | 'HIGH' {
+  if (Object.prototype.hasOwnProperty.call(SWARM_TOOL_RISK_POLICY, toolName)) {
+    return SWARM_TOOL_RISK_POLICY[toolName];
+  }
+  // Fail closed: unknown tools always require explicit approval
+  return 'HIGH';
+}
 
 export class SwarmOrchestrator {
   private agentSelector = new SwarmAgentSelector();
@@ -20,12 +65,26 @@ export class SwarmOrchestrator {
   private recoveryManager = new SwarmRecoveryManager();
   private synthesizer = new SwarmSynthesizer();
 
-  private toolExecutor = new ToolExecutor();
+  private toolExecutor: ToolExecutor;
   private permissionGuard = new ToolPermissionGuard();
   private budget = new ExecutionBudget({ maxSteps: 30 });
+  private approvalHandler?: SwarmApprovalHandler;
+  private approvalTimeoutMs: number;
+  private maxTaskRetries: number;
 
   private events: SwarmEvent[] = [];
   private isCancelled = false;
+
+  constructor(
+    sessionTokenProvider?: () => string | undefined,
+    approvalTokenProvider?: ApprovalTokenProvider,
+    options?: SwarmOrchestratorOptions
+  ) {
+    this.toolExecutor = new ToolExecutor(sessionTokenProvider, approvalTokenProvider);
+    this.approvalHandler = options?.approvalHandler;
+    this.approvalTimeoutMs = options?.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
+    this.maxTaskRetries = options?.maxTaskRetries ?? DEFAULT_MAX_TASK_RETRIES;
+  }
 
   cancelSwarm(): void {
     this.isCancelled = true;
@@ -61,6 +120,7 @@ export class SwarmOrchestrator {
     this.recordEvent('PLANNING', `Decomposed goal into ${tasks.length} atomic DAG tasks.`);
 
     const contextStore = new SwarmContextStore(missionId, goal);
+    const taskRetries = new Map<string, number>();
 
     // Initial Plan State
     const plan: SwarmExecutionPlan = {
@@ -112,13 +172,62 @@ export class SwarmOrchestrator {
             callId: `call-${t.taskId}`,
             toolName: t.toolName,
             arguments: t.toolArguments || {},
+            riskLevel: getSwarmToolRiskLevel(t.toolName),
           });
 
           if (perm.requiresApproval) {
             t.state = 'AWAITING_APPROVAL';
             this.recordEvent('AWAITING_APPROVAL', `Task "${t.title}" requires user approval: ${perm.reason}`, t.taskId, t.assignedAgentId);
             this.communicator.sendMessage(t.assignedAgentId, t.assignedAgentName, 'AGENT_APPROVAL_REQUIRED', perm.reason);
-            // Simulated user approval for autonomous pipeline verification
+
+            if (!this.approvalHandler) {
+              t.errorReason = 'APPROVAL_REQUIRED';
+              this.recordEvent(
+                'AWAITING_APPROVAL',
+                `Task "${t.title}" paused: explicit user approval handler is not connected.`,
+                t.taskId,
+                t.assignedAgentId
+              );
+              return;
+            }
+
+            let decision: SwarmApprovalDecision | null = null;
+            try {
+              const timeoutPromise = new Promise<SwarmApprovalDecision>((_, reject) => {
+                const timer = setTimeout(() => reject(new Error('APPROVAL_TIMEOUT')), this.approvalTimeoutMs);
+                if (typeof timer.unref === 'function') timer.unref();
+              });
+              decision = await Promise.race([
+                this.approvalHandler({
+                  taskId: t.taskId,
+                  title: t.title,
+                  toolName: t.toolName,
+                  toolArguments: t.toolArguments || {},
+                  reason: perm.reason,
+                  agentId: t.assignedAgentId,
+                  agentName: t.assignedAgentName,
+                }),
+                timeoutPromise,
+              ]);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'APPROVAL_ERROR';
+              t.state = 'FAILED';
+              t.errorReason = msg === 'APPROVAL_TIMEOUT' ? 'APPROVAL_TIMEOUT' : 'APPROVAL_ERROR';
+              this.recordEvent('FAILED', `Task "${t.title}" blocked (${t.errorReason}).`, t.taskId, t.assignedAgentId);
+              return;
+            }
+
+            if (this.isCancelled || !decision || !decision.approved) {
+              t.state = 'FAILED';
+              t.errorReason = this.isCancelled ? 'APPROVAL_CANCELLED' : 'APPROVAL_REJECTED';
+              this.recordEvent(
+                'FAILED',
+                `Task "${t.title}" not executed (${t.errorReason}${decision?.reason ? `: ${decision.reason}` : ''}).`,
+                t.taskId,
+                t.assignedAgentId
+              );
+              return;
+            }
           }
 
           const budgetCheck = this.budget.incrementStep();
@@ -146,10 +255,34 @@ export class SwarmOrchestrator {
           } else {
             t.state = 'FAILED';
             t.errorReason = toolRes.errorReason || 'Tool execution failed.';
-            this.recordEvent('RECOVERING', `Task failed: ${t.title}. Initiating recovery...`, t.taskId, t.assignedAgentId);
+            const isNonRetryableError =
+              /MISSING_BRIDGE_SESSION|MISSING_APPROVAL_TOKEN|APPROVAL_ARGS_MISMATCH|MISSING_OWNER_IDENTITY|APPROVAL_REJECTED|APPROVAL_TIMEOUT|APPROVAL_CANCELLED|PROCESS_ENUMERATION_TIMEOUT|DENIED|UNAUTHORIZED|FORBIDDEN|APPROVAL_REQUIRED/i.test(
+                t.errorReason
+              );
+            if (isNonRetryableError) {
+              this.recordEvent(
+                'FAILED',
+                `Non-retryable failure at "${t.title}": ${t.errorReason}`,
+                t.taskId,
+                t.assignedAgentId
+              );
+              return;
+            }
+            const usedRetries = taskRetries.get(t.taskId) ?? 0;
+            if (usedRetries >= this.maxTaskRetries) {
+              this.recordEvent(
+                'FAILED',
+                `Retry limit reached (${usedRetries}/${this.maxTaskRetries}) at "${t.title}": ${t.errorReason}`,
+                t.taskId,
+                t.assignedAgentId
+              );
+              return;
+            }
+            this.recordEvent('RECOVERING', `Task failed: ${t.title}. Initiating recovery (retry ${usedRetries + 1}/${this.maxTaskRetries})...`, t.taskId, t.assignedAgentId);
 
             const recStrategy = this.recoveryManager.handleTaskFailure(t, t.errorReason);
             if (recStrategy === 'RETRY_TASK') {
+              taskRetries.set(t.taskId, usedRetries + 1);
               t.state = 'WAITING'; // Retry on next iteration
             } else if (recStrategy === 'ABORT_SWARM') {
               this.recordEvent('FAILED', `Unrecoverable task failure at "${t.title}".`, t.taskId, t.assignedAgentId);

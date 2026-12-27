@@ -22,6 +22,17 @@ export interface NovaDesktopBridge {
   setAlwaysOnTop: (enabled: boolean) => Promise<DesktopShortcutResult & Partial<DesktopShortcutConfig>>;
   onCompanionToggleVisibility: (callback: () => void) => () => void;
   onShortcutConfigChanged: (callback: (config: DesktopShortcutConfig) => void) => () => void;
+  startSwarm?: (goal: string) => Promise<{ ok: boolean; runId?: string; error?: string }>;
+  cancelSwarm?: (runId?: string) => Promise<{ ok: boolean; error?: string }>;
+  respondSwarmApproval?: (payload: {
+    runId: string;
+    taskId: string;
+    argsHash: string;
+    approved: boolean;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  getSwarmState?: () => Promise<Record<string, unknown>>;
+  onSwarmEvent?: (callback: (event: Record<string, unknown>) => void) => () => void;
+  onSwarmApprovalRequest?: (callback: (req: Record<string, unknown>) => void) => () => void;
 }
 
 declare global {

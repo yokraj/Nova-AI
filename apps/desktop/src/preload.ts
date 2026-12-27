@@ -55,4 +55,45 @@ contextBridge.exposeInMainWorld('novaDesktop', {
       ipcRenderer.removeListener('nova:shortcut-config-changed', listener);
     };
   },
+
+  startSwarm: (goal: string): Promise<{ ok: boolean; runId?: string; error?: string }> => {
+    if (typeof goal !== 'string') {
+      return Promise.resolve({ ok: false, error: 'Goal must be a string' });
+    }
+    return ipcRenderer.invoke('nova:swarm:start', goal);
+  },
+
+  cancelSwarm: (runId?: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('nova:swarm:cancel', runId),
+
+  respondSwarmApproval: (payload: {
+    runId: string;
+    taskId: string;
+    argsHash: string;
+    approved: boolean;
+  }): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('nova:swarm:approve', payload),
+
+  getSwarmState: (): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('nova:swarm:get-state'),
+
+  onSwarmEvent: (callback: (event: Record<string, unknown>) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: Record<string, unknown>) => {
+      callback(payload);
+    };
+    ipcRenderer.on('nova:swarm:event', listener);
+    return () => {
+      ipcRenderer.removeListener('nova:swarm:event', listener);
+    };
+  },
+
+  onSwarmApprovalRequest: (callback: (req: Record<string, unknown>) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: Record<string, unknown>) => {
+      callback(payload);
+    };
+    ipcRenderer.on('nova:swarm:approval-request', listener);
+    return () => {
+      ipcRenderer.removeListener('nova:swarm:approval-request', listener);
+    };
+  },
 });

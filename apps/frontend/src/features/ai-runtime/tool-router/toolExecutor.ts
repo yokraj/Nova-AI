@@ -1,11 +1,20 @@
 import { StructuredToolCall } from '../types/toolCall.js';
 import { ToolResult } from '../types/toolResult.js';
 import { WindowsFileSystemAdapter } from '../../file-system/adapters/windowsFileSystemAdapter.js';
+import { PathResolver } from '../../file-system/resolvers/pathResolver.js';
 import { WindowsApplicationAdapter } from '../../execution-runtime/adapters/windowsApplicationAdapter.js';
 import { WindowsSystemAdapter } from '../../execution-runtime/adapters/windowsSystemAdapter.js';
 import { BrowserOrchestrator } from '../../browser/orchestrator/browserOrchestrator.js';
 import { VisionOrchestrator } from '../../vision/orchestrator/visionOrchestrator.js';
 import { ExecutionRequest } from '../../execution-runtime/types/executionRequest.js';
+
+export type ApprovalTokenProvider = (context: {
+  userId: string;
+  capability: string;
+  action: string;
+  target: Record<string, any>;
+  parameters: Record<string, any>;
+}) => string | undefined;
 
 export class ToolExecutor {
   private fsAdapter = new WindowsFileSystemAdapter();
@@ -13,6 +22,32 @@ export class ToolExecutor {
   private sysAdapter = new WindowsSystemAdapter();
   private browserOrchestrator = new BrowserOrchestrator();
   private visionOrchestrator = new VisionOrchestrator();
+  private sessionTokenProvider?: () => string | undefined;
+  private approvalTokenProvider?: ApprovalTokenProvider;
+
+  constructor(
+    sessionTokenProvider?: () => string | undefined,
+    approvalTokenProvider?: ApprovalTokenProvider
+  ) {
+    this.sessionTokenProvider = sessionTokenProvider;
+    this.approvalTokenProvider = approvalTokenProvider;
+  }
+
+  private getSessionToken(): string | undefined {
+    const token = this.sessionTokenProvider?.();
+    return token && token.trim() ? token.trim() : undefined;
+  }
+
+  private getApprovalToken(context: {
+    userId: string;
+    capability: string;
+    action: string;
+    target: Record<string, any>;
+    parameters: Record<string, any>;
+  }): string | undefined {
+    const token = this.approvalTokenProvider?.(context);
+    return token && token.trim() ? token.trim() : undefined;
+  }
 
   async executeTool(toolCall: StructuredToolCall): Promise<ToolResult> {
     const started = Date.now();
@@ -20,6 +55,7 @@ export class ToolExecutor {
 
     try {
       if (toolName === 'filesystem.create_directory') {
+        const resolvedPath = new PathResolver().resolve(args.path);
         const req: ExecutionRequest = {
           executionId: `fs-${Date.now()}`,
           commandId: `cmd-${Date.now()}`,
@@ -31,6 +67,14 @@ export class ToolExecutor {
           riskLevel: 'LOW',
           policy: 'ALLOW',
           permissions: ['FILE_SYSTEM'],
+          sessionToken: this.getSessionToken(),
+          approvalToken: this.getApprovalToken({
+            userId: 'user',
+            capability: 'FILE_SYSTEM',
+            action: 'CREATE_DIRECTORY',
+            target: { rawTarget: args.path, resolvedPath },
+            parameters: { destinationPath: undefined, contentPayload: undefined, pattern: undefined, extension: undefined },
+          }),
           timestamp: new Date().toISOString(),
         };
         const res = await this.fsAdapter.execute(req);
@@ -47,6 +91,7 @@ export class ToolExecutor {
       }
 
       if (toolName === 'filesystem.create_file') {
+        const resolvedPath = new PathResolver().resolve(args.path);
         const req: ExecutionRequest = {
           executionId: `fs-${Date.now()}`,
           commandId: `cmd-${Date.now()}`,
@@ -59,6 +104,14 @@ export class ToolExecutor {
           riskLevel: 'LOW',
           policy: 'ALLOW',
           permissions: ['FILE_SYSTEM'],
+          sessionToken: this.getSessionToken(),
+          approvalToken: this.getApprovalToken({
+            userId: 'user',
+            capability: 'FILE_SYSTEM',
+            action: 'CREATE_FILE',
+            target: { rawTarget: args.path, resolvedPath },
+            parameters: { destinationPath: undefined, contentPayload: '', pattern: undefined, extension: undefined },
+          }),
           timestamp: new Date().toISOString(),
         };
         const res = await this.fsAdapter.execute(req);
@@ -75,18 +128,28 @@ export class ToolExecutor {
       }
 
       if (toolName === 'filesystem.write_file') {
+        const resolvedPath = new PathResolver().resolve(args.path);
+        const contentPayload = args.content || '';
         const req: ExecutionRequest = {
           executionId: `fs-${Date.now()}`,
           commandId: `cmd-${Date.now()}`,
           capability: 'FILE_SYSTEM',
           action: 'WRITE_TEXT_FILE',
           target: args.path,
-          parameters: { content: args.content || '' },
+          parameters: { content: contentPayload },
           requestedBy: 'user',
           workspace: 'default',
           riskLevel: 'LOW',
           policy: 'ALLOW',
           permissions: ['FILE_SYSTEM'],
+          sessionToken: this.getSessionToken(),
+          approvalToken: this.getApprovalToken({
+            userId: 'user',
+            capability: 'FILE_SYSTEM',
+            action: 'WRITE_TEXT_FILE',
+            target: { rawTarget: args.path, resolvedPath },
+            parameters: { destinationPath: undefined, contentPayload, pattern: undefined, extension: undefined },
+          }),
           timestamp: new Date().toISOString(),
         };
         const res = await this.fsAdapter.execute(req);
@@ -103,6 +166,7 @@ export class ToolExecutor {
       }
 
       if (toolName === 'filesystem.read_file') {
+        const resolvedPath = new PathResolver().resolve(args.path);
         const req: ExecutionRequest = {
           executionId: `fs-${Date.now()}`,
           commandId: `cmd-${Date.now()}`,
@@ -114,6 +178,14 @@ export class ToolExecutor {
           riskLevel: 'SAFE',
           policy: 'ALLOW',
           permissions: ['FILE_SYSTEM'],
+          sessionToken: this.getSessionToken(),
+          approvalToken: this.getApprovalToken({
+            userId: 'user',
+            capability: 'FILE_SYSTEM',
+            action: 'READ_TEXT_FILE',
+            target: { rawTarget: args.path, resolvedPath },
+            parameters: { destinationPath: undefined, contentPayload: undefined, pattern: undefined, extension: undefined },
+          }),
           timestamp: new Date().toISOString(),
         };
         const res = await this.fsAdapter.execute(req);
@@ -262,6 +334,19 @@ export class ToolExecutor {
           riskLevel: toolName.includes('power_') || toolName.includes('terminate') ? 'HIGH' : 'SAFE',
           policy: 'ALLOW',
           permissions: ['SYSTEM_CONTROL'],
+          sessionToken: this.getSessionToken(),
+          approvalToken: this.getApprovalToken({
+            userId: 'user',
+            capability: 'SYSTEM_CONTROL',
+            action: mappedAction,
+            target: { rawTarget: args.processName || args.path || toolName },
+            parameters: {
+              volumeLevel: args.level,
+              brightnessLevel: args.level,
+              enabledState: args.enabled,
+              processName: args.processName || args.path || toolName,
+            },
+          }),
           timestamp: new Date().toISOString(),
         };
 

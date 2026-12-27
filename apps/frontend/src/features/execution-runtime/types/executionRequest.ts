@@ -10,5 +10,9 @@ export interface ExecutionRequest {
   riskLevel: 'SAFE' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
   policy: 'ALLOW' | 'ALLOW_WITH_APPROVAL' | 'DENY';
   permissions: string[];
+  /** Transient authenticated Native Bridge session token; never persist or log. */
+  sessionToken?: string;
+  /** Transient single-use ServerApprovalManager approval token; never persist or log. */
+  approvalToken?: string;
   timestamp: string;
 }

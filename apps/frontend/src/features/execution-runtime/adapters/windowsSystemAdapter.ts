@@ -46,7 +46,8 @@ export class WindowsSystemAdapter implements CapabilityAdapter {
       },
       authorization: {
         userId: request.requestedBy || 'user',
-        sessionToken: '',
+        sessionToken: (request.sessionToken || '').trim(),
+        ...(request.approvalToken?.trim() ? { approvalToken: request.approvalToken.trim() } : {}),
         riskLevel: request.riskLevel,
       },
       timestamp: new Date().toISOString(),

@@ -1265,12 +1265,35 @@ export class NativeBridgeServer {
       case 'LIST_PROCESSES':
       case 'FIND_PROCESS': {
         return new Promise((resolve) => {
-          execFile('tasklist.exe', [], (err, stdout) => {
-            if (err || !stdout) {
-              resolve({
+          let settled = false;
+          const finish = (res: NativeBridgeResponse) => {
+            if (settled) return;
+            settled = true;
+            resolve(res);
+          };
+
+          const child = execFile('tasklist.exe', [], { timeout: 4000, windowsHide: true }, (err, stdout) => {
+            const isTimeout = Boolean(
+              err && (err.killed || (err as NodeJS.ErrnoException).code === 'ETIMEDOUT' || err.signal === 'SIGTERM')
+            );
+            if (isTimeout) {
+              finish({
                 requestId: request.requestId,
                 status: 'FAILED',
                 verification: 'VERIFICATION_FAILED',
+                errorReason: 'PROCESS_ENUMERATION_TIMEOUT',
+                message: 'Timed out querying Windows tasklist after 4000ms.',
+                durationSeconds: (Date.now() - startedAt) / 1000,
+                timestamp: new Date().toISOString(),
+              });
+              return;
+            }
+            if (err || !stdout) {
+              finish({
+                requestId: request.requestId,
+                status: 'FAILED',
+                verification: 'VERIFICATION_FAILED',
+                errorReason: 'PROCESS_ENUMERATION_FAILED',
                 message: 'Failed to query Windows tasklist.',
                 durationSeconds: (Date.now() - startedAt) / 1000,
                 timestamp: new Date().toISOString(),
@@ -1279,13 +1302,24 @@ export class NativeBridgeServer {
             }
             const lines = stdout.split('\n').slice(3, 25);
             const procs = lines.map((l) => l.trim().split(/\s+/)[0]).filter(Boolean);
-            resolve({
+            finish({
               requestId: request.requestId,
               status: 'COMPLETED',
               verification: 'PROCESS_RUNNING',
               message: `Retrieved active Windows processes (${procs.length} listed).`,
               durationSeconds: (Date.now() - startedAt) / 1000,
               resultData: { processes: procs },
+              timestamp: new Date().toISOString(),
+            });
+          });
+          child.on('error', () => {
+            finish({
+              requestId: request.requestId,
+              status: 'FAILED',
+              verification: 'VERIFICATION_FAILED',
+              errorReason: 'PROCESS_ENUMERATION_FAILED',
+              message: 'Failed to spawn Windows tasklist.',
+              durationSeconds: (Date.now() - startedAt) / 1000,
               timestamp: new Date().toISOString(),
             });
           });

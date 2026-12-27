@@ -63,6 +63,7 @@ export class WindowsFileSystemAdapter implements CapabilityAdapter {
     }
 
     const bridgeSessionToken =
+      (typeof request.sessionToken === 'string' && request.sessionToken.trim()) ||
       (typeof request.parameters?.bridgeSessionToken === 'string' && request.parameters.bridgeSessionToken.trim()) ||
       (typeof request.parameters?.sessionToken === 'string' && request.parameters.sessionToken.trim()) ||
       '';
@@ -101,6 +102,7 @@ export class WindowsFileSystemAdapter implements CapabilityAdapter {
       authorization: {
         userId: request.requestedBy || 'user',
         sessionToken: bridgeSessionToken,
+        ...(request.approvalToken?.trim() ? { approvalToken: request.approvalToken.trim() } : {}),
         riskLevel: request.riskLevel || 'LOW',
       },
       timestamp: startedAt,
@@ -152,6 +154,7 @@ export class WindowsFileSystemAdapter implements CapabilityAdapter {
     const secCheck = this.pathSecurity.isSafePath(primaryPath);
     if (!secCheck.safe) return false;
     const bridgeSessionToken =
+      (typeof request.sessionToken === 'string' && request.sessionToken.trim()) ||
       (typeof request.parameters?.bridgeSessionToken === 'string' && request.parameters.bridgeSessionToken.trim()) ||
       (typeof request.parameters?.sessionToken === 'string' && request.parameters.sessionToken.trim()) ||
       '';

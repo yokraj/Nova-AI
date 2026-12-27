@@ -6,12 +6,14 @@ import { SwarmCommunicator } from '../src/features/swarm/coordination/swarmCommu
 import { SwarmConflictResolver } from '../src/features/swarm/coordination/swarmConflictResolver.js';
 import { SwarmContextStore } from '../src/features/swarm/context/swarmContextStore.js';
 import { SwarmRecoveryManager } from '../src/features/swarm/recovery/swarmRecoveryManager.js';
-import { NativeBridgeServer } from '../src/features/native-bridge/server/nativeBridgeServer.js';
+import crypto from 'node:crypto';
+import { NativeBridgeServer, computeNativeBridgeArgsHash } from '../src/features/native-bridge/server/nativeBridgeServer.js';
 
 async function runSwarmTests() {
   console.log('=== NOVA MULTI-AGENT SWARM COLLABORATION TEST SUITE ===\n');
 
-  const server = new NativeBridgeServer();
+  const ephemeralApprovalSecret = crypto.randomBytes(32).toString('hex');
+  const server = new NativeBridgeServer({ approvalSecret: ephemeralApprovalSecret });
   const selector = new SwarmAgentSelector();
   const decomposer = new SwarmTaskDecomposer();
   const scheduler = new SwarmScheduler();
@@ -84,7 +86,26 @@ async function runSwarmTests() {
     logResult('Recovery Engine Integration', recStrategy === 'RETRY_TASK' || recStrategy === 'REPLAN', `Strategy: ${recStrategy}`);
 
     // 8. Real End-to-End Windows Swarm Execution
-    const orchestrator = new SwarmOrchestrator();
+    const mintSingleUseApproval = (ctx: {
+      userId: string;
+      capability: string;
+      action: string;
+      target: Record<string, any>;
+      parameters: Record<string, any>;
+    }): string => {
+      const payload = {
+        jti: `nbjti_${crypto.randomBytes(12).toString('hex')}`,
+        sub: ctx.userId,
+        cap: ctx.capability,
+        act: ctx.action,
+        argsHash: computeNativeBridgeArgsHash(ctx.capability, ctx.action, ctx.target, ctx.parameters),
+        exp: Date.now() + 60_000,
+      };
+      const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+      const sig = crypto.createHmac('sha256', ephemeralApprovalSecret).update(payloadB64).digest('hex');
+      return `nbappr_v1.${payloadB64}.${sig}`;
+    };
+    const orchestrator = new SwarmOrchestrator(() => server.getSessionSecret(), mintSingleUseApproval);
     const swarmRes = await orchestrator.executeSwarmGoal('Analyze project security, write README, and verify deployment');
     logResult(
       'Real End-to-End Swarm Execution',
