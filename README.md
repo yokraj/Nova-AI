@@ -112,6 +112,7 @@ FastAPI interactive docs will automatically become available at: `http://localho
 ---
 
 ## 6. Project Roadmap
+## 6. Contributing
 
 - **Phase 1**: Core Backend Foundation (FastAPI, structured logging, error handling, session pooling) - *Completed*
 - **Phase 2**: Backend Database Entities, Migrations, and JWT Auths.
