@@ -13,7 +13,7 @@ from app.rag.engine import HybridRAGEngine
 from app.rag.retriever import HybridRAGRetriever
 from app.rag.context_builder import ContextBuilder
 
-router = APIRouter(prefix="/api/v1/rag", tags=["Enterprise Hybrid RAG"])
+router = APIRouter(prefix="/rag", tags=["Enterprise Hybrid RAG"])
 
 # Permission dependencies
 require_rag_query = Depends(PermissionChecker("rag:query"))

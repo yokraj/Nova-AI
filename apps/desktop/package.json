@@ -7,7 +7,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/bundle-swarm.cjs",
     "start": "npm run build && electron .",
-    "test": "node --test dist/shortcutManager.test.js dist/swarmRunner.test.js"
+    "test": "node --test dist/shortcutManager.test.js dist/swarmRunner.test.js dist/backendAuthManager.test.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.7",

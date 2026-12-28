@@ -5,6 +5,7 @@ extensions must satisfy.
 """
 
 from abc import ABC, abstractmethod
+from typing import Any
 
 from app.runtime.types import CapabilityState
 

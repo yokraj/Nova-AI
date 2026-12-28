@@ -3,7 +3,7 @@
 Maintains task-specific conversation history, active execution states, and session isolation.
 """
 
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import threading
 import time
 import uuid

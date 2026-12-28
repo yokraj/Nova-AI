@@ -1,7 +1,7 @@
 """Knowledge Graph models node relationships.
 """
 
-from typing import Dict, Set, List, Tuple
+from typing import Any, Dict, Set, List, Tuple
 
 class KnowledgeGraph:
     """Manages structural entity nodes and directional relationship edges (e.g. File imports Class, Class uses Function)."""

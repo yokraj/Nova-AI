@@ -3,7 +3,7 @@
 Enforces resource allocation boundaries and monitors utilization percentages.
 """
 
-from typing import Dict
+from typing import Dict, Optional
 import structlog
 
 from app.runtime.exceptions import ResourceExhaustedException

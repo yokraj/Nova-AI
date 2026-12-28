@@ -25,7 +25,7 @@ from app.context_engine.schemas import (
     ContextStatisticsResponse,
 )
 
-router = APIRouter(prefix="/api/v1/context", tags=["Enterprise Context Engine"])
+router = APIRouter(prefix="/context", tags=["Enterprise Context Engine"])
 
 # Permission dependencies
 require_context_read = Depends(PermissionChecker("context:read"))

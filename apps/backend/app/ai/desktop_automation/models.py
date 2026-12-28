@@ -1,6 +1,8 @@
 """Pydantic V2 data models, enums, and schemas for Universal Desktop, Browser & OS Automation Engine.
 """
 
+from __future__ import annotations
+
 from enum import Enum
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field

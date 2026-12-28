@@ -3,12 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { app, BrowserWindow, globalShortcut, ipcMain } from 'electron';
 import { CompanionShortcutManager } from './shortcutManager';
+import { BackendAuthManager } from './backendAuthManager';
 import { ApprovedTaskLedger, computeCanonicalArgsHash, SwarmApprovalBroker } from './swarmRunner';
 import type { SwarmRuntimeModule } from './swarmRuntimeTypes';
 
 let mainWindow: BrowserWindow | null = null;
 let shortcutManager: CompanionShortcutManager | null = null;
 const swarmBroker = new SwarmApprovalBroker();
+const backendAuth = new BackendAuthManager();
 let bridgeServer: InstanceType<SwarmRuntimeModule['NativeBridgeServer']> | null = null;
 let bridgeApprovalSecret: string | null = null;
 let bridgeStarted = false;
@@ -141,6 +143,55 @@ function registerIpcHandlers(): void {
     return Boolean(mainWindow && !mainWindow.isDestroyed() && event.senderFrame === mainWindow.webContents.mainFrame);
   };
 
+  ipcMain.handle('nova:auth:status', (event) => {
+    if (!isAuthorizedSender(event)) return { authenticated: false };
+    return backendAuth.getStatus();
+  });
+
+  ipcMain.handle('nova:auth:register', async (event, payload: unknown) => {
+    if (!isAuthorizedSender(event)) {
+      return { ok: false, status: { authenticated: false }, error: 'UNAUTHORIZED_SENDER' };
+    }
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, status: backendAuth.getStatus(), error: 'INVALID_REGISTRATION_INPUT' };
+    }
+    const p = payload as Record<string, unknown>;
+    if (
+      typeof p.email !== 'string' ||
+      typeof p.username !== 'string' ||
+      typeof p.password !== 'string'
+    ) {
+      return { ok: false, status: backendAuth.getStatus(), error: 'INVALID_REGISTRATION_INPUT' };
+    }
+    return backendAuth.register({
+      email: p.email,
+      username: p.username,
+      password: p.password,
+      displayName: typeof p.displayName === 'string' ? p.displayName : undefined,
+    });
+  });
+
+  ipcMain.handle('nova:auth:login', async (event, payload: unknown) => {
+    if (!isAuthorizedSender(event)) {
+      return { ok: false, status: { authenticated: false }, error: 'UNAUTHORIZED_SENDER' };
+    }
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, status: backendAuth.getStatus(), error: 'INVALID_LOGIN_PAYLOAD' };
+    }
+    const p = payload as Record<string, unknown>;
+    if (typeof p.usernameOrEmail !== 'string' || typeof p.password !== 'string') {
+      return { ok: false, status: backendAuth.getStatus(), error: 'INVALID_CREDENTIALS_INPUT' };
+    }
+    return backendAuth.login(p.usernameOrEmail, p.password);
+  });
+
+  ipcMain.handle('nova:auth:logout', async (event) => {
+    if (!isAuthorizedSender(event)) {
+      return { ok: false, status: { authenticated: false }, error: 'UNAUTHORIZED_SENDER' };
+    }
+    return backendAuth.logout();
+  });
+
   ipcMain.handle('nova:swarm:get-state', (event) => {
     if (!isAuthorizedSender(event)) return { ok: false, error: 'UNAUTHORIZED_SENDER' };
     return { ok: true, ...swarmBroker.getState() };
@@ -155,7 +206,7 @@ function registerIpcHandlers(): void {
     if (!started.ok || !started.runId) return started;
     const runId = started.runId;
 
-    const { NativeBridgeServer, SwarmOrchestrator } = loadSwarmRuntime();
+    const { NativeBridgeServer, SwarmOrchestrator, SwarmMemoryBridge } = loadSwarmRuntime();
     if (!bridgeServer) {
       bridgeApprovalSecret = crypto.randomBytes(32).toString('hex');
       bridgeServer = new NativeBridgeServer({ approvalSecret: bridgeApprovalSecret });
@@ -167,6 +218,20 @@ function registerIpcHandlers(): void {
         return { ok: false, runId, error: 'NATIVE_BRIDGE_START_FAILED' };
       }
     }
+
+    const memoryBridge = backendAuth.getStatus().authenticated
+      ? new SwarmMemoryBridge({
+          baseUrl: 'http://127.0.0.1:8000',
+          limit: 5,
+          maxTextLength: 300,
+          timeoutMs: 2000,
+          // Delegate through BackendAuthManager so 401 single-flight refresh & 403 non-refresh stay centralized
+          fetchFn: (url: string | URL | Request, init?: RequestInit) => {
+            const parsed = new URL(typeof url === 'string' ? url : url.toString());
+            return backendAuth.fetchWithAuth(`${parsed.pathname}${parsed.search}`, init);
+          },
+        })
+      : undefined;
 
     const secret = bridgeApprovalSecret!;
     const approvedTasks = new ApprovedTaskLedger();
@@ -194,6 +259,7 @@ function registerIpcHandlers(): void {
       {
         approvalTimeoutMs: 60_000,
         maxTaskRetries: 2,
+        memoryBridge,
         approvalHandler: async (req) => {
           const argsHash = computeCanonicalArgsHash(req.toolName, req.toolArguments);
           const pendingPromise = swarmBroker.requestApproval({
@@ -312,6 +378,7 @@ app.whenReady().then(() => {
 });
 
 app.on('will-quit', () => {
+  backendAuth.dispose();
   activeOrchestrator?.cancelSwarm();
   swarmBroker.dispose();
   if (bridgeServer) {

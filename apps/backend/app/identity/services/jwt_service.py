@@ -17,13 +17,15 @@ class JwtService(ITokenService):
 
     def __init__(
         self,
-        secret_key: str = "NOVA_AI_SECRET_KEY_PLACEHOLDER",
+        secret_key: str,
         algorithm: str = "HS256",
         issuer: str = "nova-ai",
         audience: str = "nova-ai-clients",
         access_token_expire_minutes: int = 30,
         refresh_token_expire_days: int = 7,
     ) -> None:
+        if not secret_key or secret_key == "NOVA_AI_SECRET_KEY_PLACEHOLDER" or len(secret_key.strip()) < 32:
+            raise ValueError("JwtService requires a non-placeholder secret_key of at least 32 characters.")
         """Initializes the JwtService.
 
         Args:

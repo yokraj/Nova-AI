@@ -29,7 +29,7 @@ from app.code_intelligence.schemas import (
     CodeHealthResponse,
 )
 
-router = APIRouter(prefix="/api/v1/repositories", tags=["Enterprise Code Intelligence"])
+router = APIRouter(prefix="/repositories", tags=["Enterprise Code Intelligence"])
 
 # Permission dependencies
 require_repo_read = Depends(PermissionChecker("repository:read"))

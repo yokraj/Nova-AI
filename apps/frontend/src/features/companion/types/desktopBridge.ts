@@ -33,6 +33,27 @@ export interface NovaDesktopBridge {
   getSwarmState?: () => Promise<Record<string, unknown>>;
   onSwarmEvent?: (callback: (event: Record<string, unknown>) => void) => () => void;
   onSwarmApprovalRequest?: (callback: (req: Record<string, unknown>) => void) => () => void;
+  getAuthStatus?: () => Promise<{ authenticated: boolean; usernameOrEmail?: string }>;
+  register?: (payload: {
+    email: string;
+    username: string;
+    password: string;
+    displayName?: string;
+  }) => Promise<{
+    ok: boolean;
+    status: { authenticated: boolean; usernameOrEmail?: string };
+    error?: string;
+  }>;
+  login?: (usernameOrEmail: string, password: string) => Promise<{
+    ok: boolean;
+    status: { authenticated: boolean; usernameOrEmail?: string };
+    error?: string;
+  }>;
+  logout?: () => Promise<{
+    ok: boolean;
+    status: { authenticated: boolean; usernameOrEmail?: string };
+    error?: string;
+  }>;
 }
 
 declare global {

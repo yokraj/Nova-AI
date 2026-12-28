@@ -4,7 +4,7 @@ Manages 20 valid dashboard streaming channel topics, prevents duplicate client
 subscriptions, and handles batch channel registration/unregistration.
 """
 
-from typing import List, Set
+from typing import List, Optional, Set
 import structlog
 
 from app.websocket.connection import WebSocketConnection

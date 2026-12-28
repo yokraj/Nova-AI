@@ -2,7 +2,7 @@
 """
 
 import asyncio
-from typing import Any, AsyncGenerator, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional
 from app.ai.gateway import IAIGateway
 from app.ai.gateway.exceptions import (
     CapabilityUnavailableError,

@@ -24,7 +24,7 @@ from app.vector_memory.schemas import (
     VectorStatisticsResponse,
 )
 
-router = APIRouter(prefix="/api/v1/vectors", tags=["Enterprise Vector Engine"])
+router = APIRouter(prefix="/vectors", tags=["Enterprise Vector Engine"])
 
 # Permission dependencies
 require_vector_read = Depends(PermissionChecker("vector:read"))

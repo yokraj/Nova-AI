@@ -25,6 +25,7 @@ const DesignSystemPage = lazy(() => import('@/pages/DesignSystemPage'));
 const SchedulesPage = lazy(() => import('@/pages/SchedulesPage'));
 const NotificationsPage = lazy(() => import('@/pages/NotificationsPage'));
 const CapabilitiesPage = lazy(() => import('@/pages/CapabilitiesPage'));
+const AuthPage = lazy(() => import('@/pages/AuthPage'));
 
 const PageFallback: React.FC = () => (
   <div className="h-96 w-full flex flex-col items-center justify-center space-y-3 text-cyan-400 font-mono">
@@ -195,6 +196,14 @@ export const AppRoutes: React.FC = () => {
           element={
             <Suspense fallback={<PageFallback />}>
               <DesignSystemPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="auth"
+          element={
+            <Suspense fallback={<PageFallback />}>
+              <AuthPage />
             </Suspense>
           }
         />

@@ -4,7 +4,7 @@ Declares password hashing utilities, cryptographic token handlers, and core work
 """
 
 from abc import ABC, abstractmethod
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 import uuid
 
 from app.database.models import User

@@ -15,7 +15,7 @@ from app.platform_validation.backup import BackupManager
 from app.platform_validation.release_manager import ReleaseManager
 from app.platform_validation.stress_testing import StressTestRunner
 
-router = APIRouter(prefix="/api/v1/validation", tags=["Enterprise Platform Validation"])
+router = APIRouter(prefix="/validation", tags=["Enterprise Platform Validation"])
 
 # Permission dependencies
 require_platform_read = Depends(PermissionChecker("platform:read"))

@@ -23,7 +23,7 @@ from app.memory.schemas import (
     MemoryStatisticsSchema,
 )
 
-router = APIRouter(prefix="/api/v1/memory", tags=["Enterprise Memory"])
+router = APIRouter(prefix="/memory", tags=["Enterprise Memory"])
 
 # Permission dependencies
 require_memory_read = Depends(PermissionChecker("memory:read"))

@@ -7,11 +7,30 @@ and secure hex token generators. Redirects to modernized security services.
 from datetime import timedelta
 from typing import Any, Dict, Optional
 
+from app.core.config import settings
 from app.identity.services.jwt_service import JwtService
 from app.identity.services.password_hasher import PasswordHasher
 
+_FORBIDDEN_PLACEHOLDERS = {
+    "NOVA_AI_SECRET_KEY_PLACEHOLDER",
+    "CHANGE_ME",
+    "YOUR_SECRET_KEY",
+    "SECRET",
+}
+
+
+def _load_validated_jwt_secret() -> str:
+    raw = (settings.JWT_SECRET_KEY or "").strip()
+    if not raw or raw in _FORBIDDEN_PLACEHOLDERS or len(raw) < 32:
+        raise RuntimeError(
+            "JWT_SECRET_KEY is missing, a placeholder, or shorter than 32 characters. "
+            "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
+        )
+    return raw
+
+
 # Global config variables preserved for imports compatibility
-JWT_SECRET_KEY = "NOVA_AI_SECRET_KEY_PLACEHOLDER"
+JWT_SECRET_KEY = _load_validated_jwt_secret()
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 REFRESH_TOKEN_EXPIRE_DAYS = 7

@@ -96,4 +96,58 @@ contextBridge.exposeInMainWorld('novaDesktop', {
       ipcRenderer.removeListener('nova:swarm:approval-request', listener);
     };
   },
+
+  getAuthStatus: (): Promise<{ authenticated: boolean; usernameOrEmail?: string }> =>
+    ipcRenderer.invoke('nova:auth:status'),
+
+  register: (payload: {
+    email: string;
+    username: string;
+    password: string;
+    displayName?: string;
+  }): Promise<{
+    ok: boolean;
+    status: { authenticated: boolean; usernameOrEmail?: string };
+    error?: string;
+  }> => {
+    if (
+      !payload ||
+      typeof payload.email !== 'string' ||
+      typeof payload.username !== 'string' ||
+      typeof payload.password !== 'string'
+    ) {
+      return Promise.resolve({
+        ok: false,
+        status: { authenticated: false },
+        error: 'INVALID_REGISTRATION_INPUT',
+      });
+    }
+    return ipcRenderer.invoke('nova:auth:register', {
+      email: payload.email,
+      username: payload.username,
+      password: payload.password,
+      displayName: payload.displayName,
+    });
+  },
+
+  login: (usernameOrEmail: string, password: string): Promise<{
+    ok: boolean;
+    status: { authenticated: boolean; usernameOrEmail?: string };
+    error?: string;
+  }> => {
+    if (typeof usernameOrEmail !== 'string' || typeof password !== 'string') {
+      return Promise.resolve({
+        ok: false,
+        status: { authenticated: false },
+        error: 'INVALID_CREDENTIALS_INPUT',
+      });
+    }
+    return ipcRenderer.invoke('nova:auth:login', { usernameOrEmail, password });
+  },
+
+  logout: (): Promise<{
+    ok: boolean;
+    status: { authenticated: boolean; usernameOrEmail?: string };
+    error?: string;
+  }> => ipcRenderer.invoke('nova:auth:logout'),
 });

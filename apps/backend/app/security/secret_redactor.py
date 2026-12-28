@@ -8,7 +8,7 @@ Guarantees:
 
 import json
 import re
-from typing import Any, Dict, List, Pattern, Tuple, Union
+from typing import Any, Dict, List, Optional, Pattern, Tuple, Union
 import structlog
 
 logger = structlog.get_logger("secret_redactor")

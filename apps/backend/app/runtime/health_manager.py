@@ -4,7 +4,7 @@ Tracks diagnostic heartbeats and checks system services availability.
 """
 
 import time
-from typing import Dict
+from typing import Any, Dict
 import structlog
 
 from app.runtime.interfaces import IKernelService

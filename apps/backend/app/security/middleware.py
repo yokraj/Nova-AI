@@ -5,7 +5,7 @@ request timing, and threat detection checks across all API endpoints.
 """
 
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from fastapi import Request, Response, status
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 import structlog

@@ -44,6 +44,7 @@ export interface SwarmRuntimeModule {
       approvalHandler?: (req: SwarmApprovalRequest) => Promise<SwarmApprovalDecision>;
       approvalTimeoutMs?: number;
       maxTaskRetries?: number;
+      memoryBridge?: unknown;
     }
   ) => {
     executeSwarmGoal(goal: string): Promise<SwarmResult>;
@@ -57,6 +58,18 @@ export interface SwarmRuntimeModule {
     start(port?: number): Promise<boolean>;
     stop(): Promise<void>;
     getSessionSecret(): string;
+  };
+  SwarmMemoryBridge: new (options?: {
+    baseUrl?: string;
+    limit?: number;
+    maxTextLength?: number;
+    timeoutMs?: number;
+    fetchFn?: typeof fetch;
+  }) => {
+    searchReadOnly(
+      query: string,
+      signal?: AbortSignal
+    ): Promise<{ ok: boolean; items: unknown[]; error?: string }>;
   };
   computeNativeBridgeArgsHash(
     capability: string,

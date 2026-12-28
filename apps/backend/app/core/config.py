@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     ALLOW_PAID_APIS: bool = False
     VOICE_OFFLINE_PRIMARY: bool = True
 
+    # Security / JWT Settings (must be provided via environment / .env)
+    JWT_SECRET_KEY: Optional[str] = None
+
     # Commercial Paid API Keys (Prohibited under Permanent Zero-Cost Policy)
     # Kept only as inert None references to prevent import errors in legacy stubs
     OPENAI_API_KEY: Optional[str] = None

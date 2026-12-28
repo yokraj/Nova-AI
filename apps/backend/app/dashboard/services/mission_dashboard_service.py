@@ -4,7 +4,7 @@ Provides dashboard tracking for active, completed, and failed mission runtime wo
 Returns repository-backed data or empty collections when mission runtime kernel integration is pending.
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import structlog
 
 from app.dashboard.repositories import DashboardRepository

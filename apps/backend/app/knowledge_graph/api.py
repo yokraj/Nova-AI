@@ -27,7 +27,7 @@ from app.knowledge_graph.schemas import (
     GraphStatisticsResponse,
 )
 
-router = APIRouter(prefix="/api/v1/graph", tags=["Enterprise Knowledge Graph Engine"])
+router = APIRouter(prefix="/graph", tags=["Enterprise Knowledge Graph Engine"])
 
 # Permission dependencies
 require_graph_read = Depends(PermissionChecker("graph:read"))
