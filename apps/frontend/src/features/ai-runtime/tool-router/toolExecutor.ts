@@ -14,6 +14,9 @@ export type ApprovalTokenProvider = (context: {
   action: string;
   target: Record<string, any>;
   parameters: Record<string, any>;
+  callId?: string;
+  toolName?: string;
+  toolArguments?: Record<string, any>;
 }) => string | undefined;
 
 export class ToolExecutor {
@@ -44,6 +47,9 @@ export class ToolExecutor {
     action: string;
     target: Record<string, any>;
     parameters: Record<string, any>;
+    callId?: string;
+    toolName?: string;
+    toolArguments?: Record<string, any>;
   }): string | undefined {
     const token = this.approvalTokenProvider?.(context);
     return token && token.trim() ? token.trim() : undefined;
@@ -74,6 +80,9 @@ export class ToolExecutor {
             action: 'CREATE_DIRECTORY',
             target: { rawTarget: args.path, resolvedPath },
             parameters: { destinationPath: undefined, contentPayload: undefined, pattern: undefined, extension: undefined },
+            callId: toolCall.callId,
+            toolName,
+            toolArguments: args,
           }),
           timestamp: new Date().toISOString(),
         };
@@ -111,6 +120,9 @@ export class ToolExecutor {
             action: 'CREATE_FILE',
             target: { rawTarget: args.path, resolvedPath },
             parameters: { destinationPath: undefined, contentPayload: '', pattern: undefined, extension: undefined },
+            callId: toolCall.callId,
+            toolName,
+            toolArguments: args,
           }),
           timestamp: new Date().toISOString(),
         };
@@ -149,6 +161,9 @@ export class ToolExecutor {
             action: 'WRITE_TEXT_FILE',
             target: { rawTarget: args.path, resolvedPath },
             parameters: { destinationPath: undefined, contentPayload, pattern: undefined, extension: undefined },
+            callId: toolCall.callId,
+            toolName,
+            toolArguments: args,
           }),
           timestamp: new Date().toISOString(),
         };
@@ -185,6 +200,9 @@ export class ToolExecutor {
             action: 'READ_TEXT_FILE',
             target: { rawTarget: args.path, resolvedPath },
             parameters: { destinationPath: undefined, contentPayload: undefined, pattern: undefined, extension: undefined },
+            callId: toolCall.callId,
+            toolName,
+            toolArguments: args,
           }),
           timestamp: new Date().toISOString(),
         };

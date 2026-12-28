@@ -19,6 +19,12 @@ esbuild
     stdin: {
       contents: [
         "export { SwarmOrchestrator, getSwarmToolRiskLevel, SWARM_TOOL_RISK_POLICY } from './src/features/swarm/runtime/swarmOrchestrator.ts';",
+        "export { validateSwarmPlan, MAX_PLAN_TASKS, MAX_TASK_DEPENDENCIES } from './src/features/swarm/planner/swarmPlanValidator.ts';",
+        "export { SwarmLlmPlanner } from './src/features/swarm/planner/swarmLlmPlanner.ts';",
+        "export { SwarmAgentSelector } from './src/features/swarm/planner/swarmAgentSelector.ts';",
+        "export { SwarmContextStore } from './src/features/swarm/context/swarmContextStore.ts';",
+        "export { SwarmMemoryBridge } from './src/features/swarm/context/swarmMemoryBridge.ts';",
+        "export { verifySwarmTaskResult } from './src/features/swarm/verification/swarmResultVerifier.ts';",
         "export { NativeBridgeServer, computeNativeBridgeArgsHash } from './src/features/native-bridge/server/nativeBridgeServer.ts';",
       ].join('\n'),
       resolveDir: frontendDir,

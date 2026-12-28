@@ -49,6 +49,33 @@ export class SwarmAgentSelector {
     },
   ];
 
+  getAvailableRoster(): SwarmAgent[] {
+    return this.availableRoster.map((a) => ({
+      ...a,
+      capabilities: [...a.capabilities],
+      tools: [...a.tools],
+    }));
+  }
+
+  resolveAgentsByIds(agentIds: Iterable<string>): SwarmAgent[] {
+    const byId = new Map(this.availableRoster.map((a) => [a.agentId, a]));
+    const resolved: SwarmAgent[] = [];
+    const seen = new Set<string>();
+    for (const id of agentIds) {
+      if (seen.has(id)) continue;
+      const agent = byId.get(id);
+      if (agent) {
+        seen.add(id);
+        resolved.push({
+          ...agent,
+          capabilities: [...agent.capabilities],
+          tools: [...agent.tools],
+        });
+      }
+    }
+    return resolved;
+  }
+
   selectAgentsForGoal(goal: string): SwarmAgent[] {
     const lowerGoal = goal.toLowerCase();
     const selectedMap = new Map<string, SwarmAgent>();

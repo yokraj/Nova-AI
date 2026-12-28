@@ -42,6 +42,41 @@ export function computeCanonicalArgsHash(
  * Trusted main-process Swarm approval & run-state broker.
  * Never exposes session secrets, approval signing secrets, or raw tokens to the renderer.
  */
+export function buildApprovalIdentity(
+  runId: string,
+  taskId: string,
+  argsHash: string
+): string {
+  return `${runId}:${taskId}:${argsHash}`;
+}
+
+/**
+ * Single-use, expiring ledger of user-approved tasks bound to exact runId:taskId:argsHash.
+ * Prevents cross-task, cross-run, modified-argument, and parallel same-tool approval collisions.
+ */
+export class ApprovedTaskLedger {
+  private entries = new Map<string, number>();
+
+  record(runId: string, taskId: string, argsHash: string, ttlMs: number = 60_000): void {
+    if (!runId || !taskId || !argsHash) return;
+    this.entries.set(buildApprovalIdentity(runId, taskId, argsHash), Date.now() + ttlMs);
+  }
+
+  consume(runId: string, taskId: string, argsHash: string, nowMs: number = Date.now()): boolean {
+    if (!runId || !taskId || !argsHash) return false;
+    const key = buildApprovalIdentity(runId, taskId, argsHash);
+    const expiresAtMs = this.entries.get(key);
+    if (expiresAtMs === undefined) return false;
+    // Always delete on lookup attempt (strict single-use semantics)
+    this.entries.delete(key);
+    return expiresAtMs > nowMs;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
 export class SwarmApprovalBroker {
   private activeRunId: string | null = null;
   private activeGoal: string | null = null;

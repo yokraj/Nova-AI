@@ -34,27 +34,25 @@ export interface SwarmOrchestratorOptions {
   approvalHandler?: SwarmApprovalHandler;
   approvalTimeoutMs?: number;
   maxTaskRetries?: number;
+  useLocalLlmPlanner?: boolean;
+  allowDeterministicFallback?: boolean;
+  llmPlanner?: SwarmLlmPlanner;
+  memoryBridge?: SwarmMemoryBridge;
 }
+
+import {
+  getSwarmToolRiskLevel,
+  SWARM_TOOL_RISK_POLICY,
+  validateSwarmPlan,
+} from '../planner/swarmPlanValidator';
+import { SwarmLlmPlanner } from '../planner/swarmLlmPlanner';
+import { verifySwarmTaskResult } from '../verification/swarmResultVerifier';
+import { SwarmMemoryBridge } from '../context/swarmMemoryBridge';
+
+export { getSwarmToolRiskLevel, SWARM_TOOL_RISK_POLICY };
 
 const DEFAULT_MAX_TASK_RETRIES = 2;
 const DEFAULT_APPROVAL_TIMEOUT_MS = 60_000;
-
-export const SWARM_TOOL_RISK_POLICY: Record<string, 'LOW' | 'HIGH'> = {
-  'system.get_info': 'LOW',
-  'system.process_list': 'LOW',
-  'filesystem.read_file': 'LOW',
-  'filesystem.create_directory': 'HIGH',
-  'filesystem.create_file': 'HIGH',
-  'filesystem.write_file': 'HIGH',
-};
-
-export function getSwarmToolRiskLevel(toolName: string): 'LOW' | 'HIGH' {
-  if (Object.prototype.hasOwnProperty.call(SWARM_TOOL_RISK_POLICY, toolName)) {
-    return SWARM_TOOL_RISK_POLICY[toolName];
-  }
-  // Fail closed: unknown tools always require explicit approval
-  return 'HIGH';
-}
 
 export class SwarmOrchestrator {
   private agentSelector = new SwarmAgentSelector();
@@ -71,6 +69,10 @@ export class SwarmOrchestrator {
   private approvalHandler?: SwarmApprovalHandler;
   private approvalTimeoutMs: number;
   private maxTaskRetries: number;
+  private useLocalLlmPlanner: boolean;
+  private allowDeterministicFallback?: boolean;
+  private llmPlanner: SwarmLlmPlanner;
+  private memoryBridge?: SwarmMemoryBridge;
 
   private events: SwarmEvent[] = [];
   private isCancelled = false;
@@ -84,6 +86,10 @@ export class SwarmOrchestrator {
     this.approvalHandler = options?.approvalHandler;
     this.approvalTimeoutMs = options?.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
     this.maxTaskRetries = options?.maxTaskRetries ?? DEFAULT_MAX_TASK_RETRIES;
+    this.useLocalLlmPlanner = options?.useLocalLlmPlanner ?? false;
+    this.allowDeterministicFallback = options?.allowDeterministicFallback;
+    this.llmPlanner = options?.llmPlanner ?? new SwarmLlmPlanner();
+    this.memoryBridge = options?.memoryBridge;
   }
 
   cancelSwarm(): void {
@@ -111,13 +117,84 @@ export class SwarmOrchestrator {
 
     this.recordEvent('PLANNING', `Initiating Multi-Agent Swarm Collaboration for goal: "${goal}"`);
 
-    // Step 1: Select Optimal Agents
-    const agents = this.agentSelector.selectAgentsForGoal(goal);
-    this.recordEvent('PLANNING', `Selected ${agents.length} specialized agents: ${agents.map((a) => a.name).join(', ')}`);
+    let memoryReferences: Awaited<ReturnType<SwarmMemoryBridge['searchReadOnly']>>['items'] = [];
+    if (this.memoryBridge) {
+      const mem = await this.memoryBridge.searchReadOnly(goal);
+      if (mem.ok && mem.items.length > 0) {
+        memoryReferences = mem.items;
+        this.recordEvent(
+          'PLANNING',
+          `Retrieved ${mem.items.length} read-only untrusted memory reference(s).`
+        );
+      }
+    }
 
-    // Step 2: Task Decomposition & DAG Construction
-    const { tasks, dependencies } = this.decomposer.decomposeGoal(goal, agents);
-    this.recordEvent('PLANNING', `Decomposed goal into ${tasks.length} atomic DAG tasks.`);
+    // Step 1 & 2: Agent Selection & Task Decomposition (Dynamic LLM vs Deterministic)
+    let agents: ReturnType<SwarmAgentSelector['selectAgentsForGoal']>;
+    let tasks: ReturnType<SwarmTaskDecomposer['decomposeGoal']>['tasks'];
+    let dependencies: ReturnType<SwarmTaskDecomposer['decomposeGoal']>['dependencies'];
+    if (this.useLocalLlmPlanner) {
+      const fullRoster = this.agentSelector.getAvailableRoster();
+      const planned = await this.llmPlanner.planGoal(goal, fullRoster, {
+        allowDeterministicFallback: this.allowDeterministicFallback,
+        memoryReferences,
+      });
+      if (!planned.ok) {
+        this.recordEvent('FAILED', `LLM planning failed: ${planned.error || 'UNKNOWN'}`);
+        const contextStore = new SwarmContextStore(missionId, goal);
+        return this.synthesizer.synthesizeSwarmResult(
+          `swarm-${Date.now()}`,
+          missionId,
+          goal,
+          [],
+          contextStore.getContext(),
+          this.events,
+          this.communicator.getMessages(),
+          Date.now() - startedAt
+        );
+      }
+      tasks = planned.tasks;
+      dependencies = planned.dependencies;
+      agents = this.agentSelector.resolveAgentsByIds(tasks.map((t) => t.assignedAgentId));
+      this.recordEvent(
+        'PLANNING',
+        planned.planningMode === 'LLM'
+          ? `Dynamically selected ${agents.length} agent(s) and planned ${tasks.length} task(s) via local LLM (${planned.modelUsed}).`
+          : `Fell back to deterministic planner (${planned.fallbackReason}): ${agents.length} agent(s), ${tasks.length} task(s).`
+      );
+    } else {
+      agents = this.agentSelector.selectAgentsForGoal(goal);
+      this.recordEvent('PLANNING', `Selected ${agents.length} specialized agents: ${agents.map((a) => a.name).join(', ')}`);
+      const det = this.decomposer.decomposeGoal(goal, agents);
+      tasks = det.tasks;
+      dependencies = det.dependencies;
+      this.recordEvent('PLANNING', `Decomposed goal into ${tasks.length} atomic DAG tasks.`);
+    }
+
+    // Step 2.5: Strict Plan Schema & DAG Validation (fail closed)
+    const validation = validateSwarmPlan(
+      { tasks, dependencies },
+      agents.map((a) => a.agentId)
+    );
+    if (!validation.valid) {
+      const details = validation.errors.map((e) => `${e.code}${e.taskId ? ` (${e.taskId})` : ''}: ${e.message}`).join('; ');
+      this.recordEvent('FAILED', `Plan validation failed (PLAN_VALIDATION_FAILED): ${details}`);
+      for (const t of tasks) {
+        t.state = 'CANCELLED';
+        t.errorReason = 'PLAN_VALIDATION_FAILED';
+      }
+      const contextStore = new SwarmContextStore(missionId, goal);
+      return this.synthesizer.synthesizeSwarmResult(
+        `swarm-${Date.now()}`,
+        missionId,
+        goal,
+        tasks,
+        contextStore.getContext(),
+        this.events,
+        this.communicator.getMessages(),
+        Date.now() - startedAt
+      );
+    }
 
     const contextStore = new SwarmContextStore(missionId, goal);
     const taskRetries = new Map<string, number>();
@@ -164,6 +241,17 @@ export class SwarmOrchestrator {
       const taskPromises = readyTasks.map(async (t) => {
         t.state = 'RUNNING';
         t.startedAt = new Date().toISOString();
+        const scopedContext = contextStore.buildTaskContext(t);
+        const depCount = Object.keys(scopedContext.dependencyOutputs).length;
+        if (depCount > 0) {
+          this.communicator.sendMessage(
+            t.assignedAgentId,
+            t.assignedAgentName,
+            'AGENT_HANDOFF',
+            `Received bounded context from ${depCount} upstream task(s).`,
+            scopedContext
+          );
+        }
         this.recordEvent('RUNNING', `Agent "${t.assignedAgentName}" started task: ${t.title}`, t.taskId, t.assignedAgentId);
 
         // Tool Permission Check
@@ -245,13 +333,24 @@ export class SwarmOrchestrator {
             arguments: t.toolArguments || {},
           });
 
-          if (toolRes.success) {
+          const verification = verifySwarmTaskResult(t, toolRes);
+          if (toolRes.success && verification.status === 'VERIFIED') {
             t.state = 'COMPLETED';
             t.completedAt = new Date().toISOString();
-            t.outputSummary = toolRes.observationSummary || 'Task completed successfully.';
+            t.outputSummary = verification.evidenceSummary || toolRes.observationSummary || 'Task completed successfully.';
             contextStore.recordTaskOutput(t.taskId, t.outputSummary);
             this.communicator.sendMessage(t.assignedAgentId, t.assignedAgentName, 'AGENT_RESULT', t.outputSummary);
             this.recordEvent('RUNNING', `Task completed: ${t.title} (${t.outputSummary})`, t.taskId, t.assignedAgentId);
+          } else if (toolRes.success && verification.status !== 'VERIFIED') {
+            t.state = 'FAILED';
+            t.errorReason = `VERIFICATION_${verification.status}: ${verification.reason}`;
+            this.recordEvent(
+              'FAILED',
+              `Task verification failed at "${t.title}": ${t.errorReason}`,
+              t.taskId,
+              t.assignedAgentId
+            );
+            return;
           } else {
             t.state = 'FAILED';
             t.errorReason = toolRes.errorReason || 'Tool execution failed.';

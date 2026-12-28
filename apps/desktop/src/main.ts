@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { app, BrowserWindow, globalShortcut, ipcMain } from 'electron';
 import { CompanionShortcutManager } from './shortcutManager';
-import { computeCanonicalArgsHash, SwarmApprovalBroker } from './swarmRunner';
+import { ApprovedTaskLedger, computeCanonicalArgsHash, SwarmApprovalBroker } from './swarmRunner';
 import type { SwarmRuntimeModule } from './swarmRuntimeTypes';
 
 let mainWindow: BrowserWindow | null = null;
@@ -18,15 +18,6 @@ function loadSwarmRuntime(): SwarmRuntimeModule {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   return require(path.join(__dirname, 'swarmRuntime.cjs')) as SwarmRuntimeModule;
 }
-
-const TOOL_TO_CAP_ACTION: Record<string, string> = {
-  'system.get_info': 'SYSTEM_CONTROL:GET_SYSTEM_INFO',
-  'system.process_list': 'SYSTEM_CONTROL:LIST_PROCESSES',
-  'filesystem.create_directory': 'FILE_SYSTEM:CREATE_DIRECTORY',
-  'filesystem.create_file': 'FILE_SYSTEM:CREATE_FILE',
-  'filesystem.write_file': 'FILE_SYSTEM:WRITE_TEXT_FILE',
-  'filesystem.read_file': 'FILE_SYSTEM:READ_TEXT_FILE',
-};
 
 function mintApprovalTokenForMain(
   secret: string,
@@ -178,7 +169,7 @@ function registerIpcHandlers(): void {
     }
 
     const secret = bridgeApprovalSecret!;
-    const approvedTasks = new Set<string>();
+    const approvedTasks = new ApprovedTaskLedger();
     const orchestrator = new SwarmOrchestrator(
       () => bridgeServer?.getSessionSecret(),
       (ctx) => {
@@ -189,9 +180,15 @@ function registerIpcHandlers(): void {
         if (isReadOnly) {
           return mintApprovalTokenForMain(secret, ctx);
         }
-        const taskKey = `${ctx.capability}:${ctx.action}`;
-        if (!approvedTasks.has(taskKey)) return undefined;
-        approvedTasks.delete(taskKey);
+        const ctxExt = ctx as typeof ctx & {
+          callId?: string;
+          toolName?: string;
+          toolArguments?: Record<string, unknown>;
+        };
+        if (!ctxExt.callId || !ctxExt.toolName) return undefined;
+        const taskId = ctxExt.callId.startsWith('call-') ? ctxExt.callId.slice(5) : ctxExt.callId;
+        const argsHash = computeCanonicalArgsHash(ctxExt.toolName, ctxExt.toolArguments || {});
+        if (!approvedTasks.consume(runId, taskId, argsHash)) return undefined;
         return mintApprovalTokenForMain(secret, ctx);
       },
       {
@@ -223,7 +220,7 @@ function registerIpcHandlers(): void {
           });
           const approved = await pendingPromise;
           if (approved) {
-            approvedTasks.add(TOOL_TO_CAP_ACTION[req.toolName] ?? req.toolName);
+            approvedTasks.record(runId, req.taskId, argsHash, 60_000);
           }
           return { approved };
         },
@@ -260,6 +257,7 @@ function registerIpcHandlers(): void {
         swarmBroker.finishRun('FAILED');
       })
       .finally(() => {
+        approvedTasks.clear();
         activeOrchestrator = null;
       });
 
