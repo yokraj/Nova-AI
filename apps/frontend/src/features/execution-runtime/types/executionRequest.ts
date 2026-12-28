@@ -14,5 +14,7 @@ export interface ExecutionRequest {
   sessionToken?: string;
   /** Transient single-use ServerApprovalManager approval token; never persist or log. */
   approvalToken?: string;
+  /** Transient cancellation signal; never serialize, persist, or log. */
+  signal?: AbortSignal;
   timestamp: string;
 }

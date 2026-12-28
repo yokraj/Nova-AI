@@ -108,7 +108,7 @@ export class WindowsFileSystemAdapter implements CapabilityAdapter {
       timestamp: startedAt,
     };
 
-    const bridgeRes = await this.bridgeClient.executeNative(bridgeReq);
+    const bridgeRes = await this.bridgeClient.executeNative(bridgeReq, { signal: request.signal });
 
     if (bridgeRes.status === 'COMPLETED') {
       return {

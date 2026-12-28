@@ -50,7 +50,8 @@ export type CompanionActivityState =
   | 'head_tilt'
   | 'approval_required'
   | 'celebration'
-  | 'error';
+  | 'error'
+  | 'sleeping';
 
 export type EventSourceChannel = 'voice' | 'conversation' | 'command' | 'websocket' | 'user';
 
@@ -74,6 +75,7 @@ const STATE_PRIORITY: Record<CompanionActivityState, number> = {
   head_tilt: 50,
   celebration: 40,
   idle: 10,
+  sleeping: 5,
 };
 
 export const ACTIVITY_TO_CLIP: Record<CompanionActivityState, RedPandaClipName> = {
@@ -89,6 +91,7 @@ export const ACTIVITY_TO_CLIP: Record<CompanionActivityState, RedPandaClipName> 
   approval_required: 'approval_gesture',
   celebration: 'celebration',
   error: 'concerned_error',
+  sleeping: 'idle_breathing',
 };
 
 interface CompanionStore {

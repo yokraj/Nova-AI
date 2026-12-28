@@ -7,7 +7,13 @@ export class SwarmScheduler {
     );
 
     return tasks.filter((t) => {
-      if (t.state === 'COMPLETED' || t.state === 'RUNNING' || t.state === 'FAILED' || t.state === 'CANCELLED') {
+      if (
+        t.state === 'COMPLETED' ||
+        t.state === 'RUNNING' ||
+        t.state === 'AWAITING_APPROVAL' ||
+        t.state === 'FAILED' ||
+        t.state === 'CANCELLED'
+      ) {
         return false;
       }
       // Ready if all dependencies are in completedTaskIds

@@ -55,9 +55,25 @@ export class ToolExecutor {
     return token && token.trim() ? token.trim() : undefined;
   }
 
-  async executeTool(toolCall: StructuredToolCall): Promise<ToolResult> {
+  async executeTool(
+    toolCall: StructuredToolCall,
+    options?: { signal?: AbortSignal }
+  ): Promise<ToolResult> {
     const started = Date.now();
     const { toolName, arguments: args } = toolCall;
+    const signal = options?.signal;
+
+    if (signal?.aborted) {
+      return {
+        callId: toolCall.callId,
+        toolName,
+        success: false,
+        errorReason: 'REQUEST_CANCELLED',
+        durationMs: 0,
+        observationSummary: 'Tool execution cancelled before dispatch.',
+        verifiedState: false,
+      };
+    }
 
     try {
       if (toolName === 'filesystem.create_directory') {
@@ -84,6 +100,7 @@ export class ToolExecutor {
             toolName,
             toolArguments: args,
           }),
+          signal,
           timestamp: new Date().toISOString(),
         };
         const res = await this.fsAdapter.execute(req);
@@ -365,6 +382,7 @@ export class ToolExecutor {
               processName: args.processName || args.path || toolName,
             },
           }),
+          signal,
           timestamp: new Date().toISOString(),
         };
 

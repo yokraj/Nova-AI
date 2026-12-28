@@ -1,4 +1,4 @@
-import { SwarmTask, SwarmResult, SwarmEvent, SwarmMessage, SwarmContext } from '../types/swarm';
+import { SwarmTask, SwarmResult, SwarmEvent, SwarmMessage, SwarmContext, SwarmStatus } from '../types/swarm';
 
 export class SwarmSynthesizer {
   synthesizeSwarmResult(
@@ -9,12 +9,15 @@ export class SwarmSynthesizer {
     context: SwarmContext,
     events: SwarmEvent[],
     messages: SwarmMessage[],
-    durationSeconds: number
+    durationSeconds: number,
+    statusOverride?: SwarmStatus
   ): SwarmResult {
     const completedTasks = tasks.filter((t) => t.state === 'COMPLETED');
     const totalTasks = tasks.length;
     const readinessPercentage = totalTasks > 0 ? Math.round((completedTasks.length / totalTasks) * 100) : 100;
-    const success = tasks.every((t) => t.state === 'COMPLETED');
+    const allCompleted = tasks.every((t) => t.state === 'COMPLETED');
+    const finalStatus: SwarmStatus = statusOverride ?? (allCompleted ? 'COMPLETED' : 'FAILED');
+    const success = finalStatus === 'COMPLETED' && allCompleted;
 
     const findings: string[] = [];
     const recommendations: string[] = [];
@@ -40,7 +43,7 @@ export class SwarmSynthesizer {
       missionId,
       goal,
       success,
-      status: success ? 'COMPLETED' : 'FAILED',
+      status: finalStatus,
       readinessPercentage,
       summary: `Swarm execution completed ${completedTasks.length}/${totalTasks} tasks (${readinessPercentage}% readiness) for goal: "${goal}".`,
       tasksCompleted: completedTasks.length,

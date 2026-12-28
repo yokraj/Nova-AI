@@ -5,7 +5,20 @@ import { useCompanionStore } from '../stores/useCompanionStore';
 
 export function useCompanionEventSync(): void {
   const triggerCompanionEvent = useCompanionStore((s) => s.triggerCompanionEvent);
+  const activityState = useCompanionStore((s) => s.activityState);
+  const activityText = useCompanionStore((s) => s.activityText);
   const seenIdsRef = useRef<Set<string>>(new Set());
+  const lastPushedRef = useRef<string>('');
+
+  // Mirror real-time voice/chat/companion state transitions to the floating Electron pet window
+  useEffect(() => {
+    const push = window.novaDesktop?.pushCompanionState;
+    if (!push) return;
+    const key = `${activityState}|${activityText}`;
+    if (lastPushedRef.current === key) return;
+    lastPushedRef.current = key;
+    push({ state: activityState, label: activityText });
+  }, [activityState, activityText]);
 
   useEffect(() => {
     let isMounted = true;

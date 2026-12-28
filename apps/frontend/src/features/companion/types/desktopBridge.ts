@@ -54,6 +54,12 @@ export interface NovaDesktopBridge {
     status: { authenticated: boolean; usernameOrEmail?: string };
     error?: string;
   }>;
+  toggleCompanionPetWindow?: () => Promise<{ ok: boolean; visible: boolean }>;
+  setCompanionIgnoreMouse?: (ignore: boolean) => void;
+  pushCompanionState?: (payload: { state: string; label?: string }) => void;
+  onCompanionStateUpdate?: (
+    callback: (payload: { state: string; label?: string }) => void
+  ) => () => void;
 }
 
 declare global {

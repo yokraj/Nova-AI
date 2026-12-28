@@ -8,6 +8,7 @@ import { ApprovedTaskLedger, computeCanonicalArgsHash, SwarmApprovalBroker } fro
 import type { SwarmRuntimeModule } from './swarmRuntimeTypes';
 
 let mainWindow: BrowserWindow | null = null;
+let companionWindow: BrowserWindow | null = null;
 let shortcutManager: CompanionShortcutManager | null = null;
 const swarmBroker = new SwarmApprovalBroker();
 const backendAuth = new BackendAuthManager();
@@ -15,6 +16,8 @@ let bridgeServer: InstanceType<SwarmRuntimeModule['NativeBridgeServer']> | null 
 let bridgeApprovalSecret: string | null = null;
 let bridgeStarted = false;
 let activeOrchestrator: InstanceType<SwarmRuntimeModule['SwarmOrchestrator']> | null = null;
+const MAX_RECENT_TRACE_EVENTS = 200;
+let recentTraceEvents: Array<Record<string, unknown>> = [];
 
 function loadSwarmRuntime(): SwarmRuntimeModule {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -69,6 +72,68 @@ function handleCompanionShortcutTrigger(): void {
   mainWindow.webContents.send('nova:companion-toggle-visibility');
 }
 
+function emitCompanionState(state: string, label?: string): void {
+  if (companionWindow && !companionWindow.isDestroyed()) {
+    companionWindow.webContents.send('nova:companion:state-update', { state, label });
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('nova:companion:state-update', { state, label });
+  }
+}
+
+function mapSwarmStatusToCompanionState(status: string): string {
+  switch (status) {
+    case 'PLANNING':
+      return 'thinking';
+    case 'RUNNING':
+      return 'working';
+    case 'AWAITING_APPROVAL':
+      return 'approval_required';
+    case 'COMPLETED':
+      return 'celebration';
+    case 'FAILED':
+      return 'error';
+    case 'CANCELLED':
+    default:
+      return 'idle';
+  }
+}
+
+function createCompanionPetWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 260,
+    height: 260,
+    transparent: true,
+    frame: false,
+    hasShadow: false,
+    resizable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    focusable: true,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  win.setAlwaysOnTop(true, 'floating');
+  win.setIgnoreMouseEvents(true, { forward: true });
+
+  const target = resolveFrontendTarget();
+  if (target.file) {
+    void win.loadFile(target.file, { hash: '/companion' });
+  } else if (target.url) {
+    void win.loadURL(`${target.url}#/companion`);
+  }
+
+  win.on('closed', () => {
+    companionWindow = null;
+  });
+  return win;
+}
+
 function createMainWindow(): BrowserWindow {
   const alwaysOnTop = shortcutManager?.getConfig().alwaysOnTop ?? false;
   const win = new BrowserWindow({
@@ -91,11 +156,25 @@ function createMainWindow(): BrowserWindow {
   }
 
   const target = resolveFrontendTarget();
+  const initialHash = backendAuth.getStatus().authenticated ? '/' : '/auth';
   if (target.file) {
-    void win.loadFile(target.file);
+    void win.loadFile(target.file, { hash: initialHash });
   } else if (target.url) {
-    void win.loadURL(target.url);
+    void win.loadURL(`${target.url}#${initialHash}`);
   }
+
+  // Main-process navigation guard: bounce unauthenticated in-page hash navigation back to #/auth
+  win.webContents.on('did-navigate-in-page', (_event, url) => {
+    if (backendAuth.getStatus().authenticated) return;
+    const hashIndex = url.indexOf('#');
+    const hash = hashIndex >= 0 ? url.slice(hashIndex) : '';
+    if (hash === '#/auth' || hash.startsWith('#/auth?')) return;
+    if (target.file) {
+      void win.loadFile(target.file, { hash: '/auth' });
+    } else if (target.url) {
+      void win.loadURL(`${target.url}#/auth`);
+    }
+  });
 
   win.on('closed', () => {
     mainWindow = null;
@@ -140,8 +219,69 @@ function registerIpcHandlers(): void {
   });
 
   const isAuthorizedSender = (event: Electron.IpcMainInvokeEvent): boolean => {
-    return Boolean(mainWindow && !mainWindow.isDestroyed() && event.senderFrame === mainWindow.webContents.mainFrame);
+    const mainOk = Boolean(
+      mainWindow && !mainWindow.isDestroyed() && event.senderFrame === mainWindow.webContents.mainFrame
+    );
+    const petOk = Boolean(
+      companionWindow && !companionWindow.isDestroyed() && event.senderFrame === companionWindow.webContents.mainFrame
+    );
+    return mainOk || petOk;
   };
+
+  ipcMain.handle('nova:companion:toggle-pet', (event) => {
+    if (!isAuthorizedSender(event)) return { ok: false, visible: false };
+    if (!companionWindow || companionWindow.isDestroyed()) {
+      companionWindow = createCompanionPetWindow();
+      return { ok: true, visible: true };
+    }
+    if (companionWindow.isVisible()) {
+      companionWindow.hide();
+      return { ok: true, visible: false };
+    }
+    companionWindow.show();
+    companionWindow.setAlwaysOnTop(true, 'floating');
+    return { ok: true, visible: true };
+  });
+
+  ipcMain.on('nova:companion:set-ignore-mouse', (event, ignore: unknown) => {
+    if (!companionWindow || companionWindow.isDestroyed()) return;
+    if (event.senderFrame !== companionWindow.webContents.mainFrame) return;
+    if (typeof ignore !== 'boolean') return;
+    companionWindow.setIgnoreMouseEvents(ignore, { forward: true });
+  });
+
+  const ALLOWED_COMPANION_STATES = new Set([
+    'idle',
+    'wake',
+    'listening',
+    'thinking',
+    'speaking',
+    'research',
+    'working',
+    'walking',
+    'head_tilt',
+    'approval_required',
+    'celebration',
+    'error',
+    'sleeping',
+  ]);
+  let lastCompanionBroadcastKey = '';
+
+  ipcMain.on('nova:companion:push-state', (event, payload: unknown) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (event.senderFrame !== mainWindow.webContents.mainFrame) return;
+    if (!payload || typeof payload !== 'object') return;
+    const rec = payload as Record<string, unknown>;
+    const state = typeof rec.state === 'string' ? rec.state : '';
+    if (!ALLOWED_COMPANION_STATES.has(state)) return;
+    const label = typeof rec.label === 'string' ? rec.label.slice(0, 160) : '';
+    const key = `${state}|${label}`;
+    if (lastCompanionBroadcastKey === key) return;
+    lastCompanionBroadcastKey = key;
+    if (companionWindow && !companionWindow.isDestroyed()) {
+      companionWindow.webContents.send('nova:companion:state-update', { state, label });
+    }
+  });
 
   ipcMain.handle('nova:auth:status', (event) => {
     if (!isAuthorizedSender(event)) return { authenticated: false };
@@ -194,7 +334,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('nova:swarm:get-state', (event) => {
     if (!isAuthorizedSender(event)) return { ok: false, error: 'UNAUTHORIZED_SENDER' };
-    return { ok: true, ...swarmBroker.getState() };
+    return { ok: true, ...swarmBroker.getState(), trace: recentTraceEvents };
   });
 
   ipcMain.handle('nova:swarm:start', async (event, goal: unknown) => {
@@ -235,6 +375,14 @@ function registerIpcHandlers(): void {
 
     const secret = bridgeApprovalSecret!;
     const approvedTasks = new ApprovedTaskLedger();
+    recentTraceEvents = [];
+    const pushTraceToRenderer = (payload: Record<string, unknown>) => {
+      recentTraceEvents.push(payload);
+      if (recentTraceEvents.length > MAX_RECENT_TRACE_EVENTS) {
+        recentTraceEvents.shift();
+      }
+      mainWindow?.webContents.send('nova:swarm:event', payload);
+    };
     const orchestrator = new SwarmOrchestrator(
       () => bridgeServer?.getSessionSecret(),
       (ctx) => {
@@ -260,8 +408,23 @@ function registerIpcHandlers(): void {
         approvalTimeoutMs: 60_000,
         maxTaskRetries: 2,
         memoryBridge,
+        onTraceEvent: (tr) => {
+          pushTraceToRenderer({
+            sequence: tr.sequence,
+            eventId: tr.eventId,
+            runId,
+            taskId: tr.taskId,
+            agentId: tr.agentId,
+            eventType: tr.eventType,
+            wave: typeof tr.metadata?.wave === 'number' ? tr.metadata.wave : undefined,
+            status: tr.status,
+            message: tr.message,
+            timestamp: tr.timestamp,
+          });
+        },
         approvalHandler: async (req) => {
           const argsHash = computeCanonicalArgsHash(req.toolName, req.toolArguments);
+          emitCompanionState('approval_required', `Approval needed: ${req.title}`);
           const pendingPromise = swarmBroker.requestApproval({
             runId,
             taskId: req.taskId,
@@ -294,26 +457,30 @@ function registerIpcHandlers(): void {
     );
     activeOrchestrator = orchestrator;
 
+    emitCompanionState('working', 'Running Swarm tasks');
     void orchestrator
       .executeSwarmGoal(goal.trim())
       .then((res) => {
-        for (const ev of res.eventHistory || []) {
-          mainWindow?.webContents.send('nova:swarm:event', {
-            eventId: ev.eventId,
-            runId,
-            status: ev.status,
-            message: ev.message,
-          });
-        }
-        mainWindow?.webContents.send('nova:swarm:event', {
-          eventId: `done-${Date.now()}`,
+        emitCompanionState(mapSwarmStatusToCompanionState(res.status), res.summary);
+        pushTraceToRenderer({
+          eventId: `done-${runId}`,
           runId,
+          eventType:
+            res.status === 'COMPLETED'
+              ? 'RUN_COMPLETED'
+              : res.status === 'CANCELLED'
+                ? 'RUN_CANCELLED'
+                : 'RUN_FAILED',
           status: res.status,
           message: res.summary,
+          durationSeconds: res.durationSeconds,
+          handoffCount: Array.isArray(res.handoffs) ? res.handoffs.length : 0,
+          timestamp: new Date().toISOString(),
         });
         swarmBroker.finishRun(res.status === 'COMPLETED' ? 'COMPLETED' : 'FAILED');
       })
       .catch(() => {
+        emitCompanionState('error', 'Swarm execution failed');
         mainWindow?.webContents.send('nova:swarm:event', {
           eventId: `err-${Date.now()}`,
           runId,
@@ -333,6 +500,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('nova:swarm:cancel', (event, runId: unknown) => {
     if (!isAuthorizedSender(event)) return { ok: false, error: 'UNAUTHORIZED_SENDER' };
     activeOrchestrator?.cancelSwarm();
+    emitCompanionState('idle', 'Cancelled');
     return swarmBroker.cancelRun(typeof runId === 'string' ? runId : undefined);
   });
 
@@ -379,6 +547,10 @@ app.whenReady().then(() => {
 
 app.on('will-quit', () => {
   backendAuth.dispose();
+  if (companionWindow && !companionWindow.isDestroyed()) {
+    companionWindow.destroy();
+    companionWindow = null;
+  }
   activeOrchestrator?.cancelSwarm();
   swarmBroker.dispose();
   if (bridgeServer) {

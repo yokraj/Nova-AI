@@ -54,7 +54,7 @@ export class WindowsSystemAdapter implements CapabilityAdapter {
     };
 
     try {
-      const res = await this.bridgeClient.executeNative(bridgeReq);
+      const res = await this.bridgeClient.executeNative(bridgeReq, { signal: request.signal });
       const now = new Date().toISOString();
 
       return {

@@ -2,6 +2,7 @@ import React, { Suspense, lazy } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import AppLayout from '@/layouts/AppLayout';
 import DashboardPage from '@/pages/DashboardPage';
+import RequireAuth from '@/routes/RequireAuth';
 import { Loader2 } from 'lucide-react';
 
 // Route Code Splitting with React.lazy
@@ -26,6 +27,7 @@ const SchedulesPage = lazy(() => import('@/pages/SchedulesPage'));
 const NotificationsPage = lazy(() => import('@/pages/NotificationsPage'));
 const CapabilitiesPage = lazy(() => import('@/pages/CapabilitiesPage'));
 const AuthPage = lazy(() => import('@/pages/AuthPage'));
+const CompanionPetPage = lazy(() => import('@/pages/CompanionPetPage'));
 
 const PageFallback: React.FC = () => (
   <div className="h-96 w-full flex flex-col items-center justify-center space-y-3 text-cyan-400 font-mono">
@@ -37,7 +39,37 @@ const PageFallback: React.FC = () => (
 export const AppRoutes: React.FC = () => {
   return (
     <Routes>
-      <Route path="/" element={<AppLayout />}>
+      <Route
+        path="/companion"
+        element={
+          <Suspense fallback={null}>
+            <CompanionPetPage />
+          </Suspense>
+        }
+      />
+      <Route
+        path="/auth"
+        element={
+          <Suspense
+            fallback={
+              <div className="h-screen w-full flex flex-col items-center justify-center bg-[#07090f] text-slate-300 space-y-3">
+                <Loader2 className="w-7 h-7 animate-spin text-indigo-400" />
+                <span className="text-xs tracking-wide text-slate-400">Loading sign-in...</span>
+              </div>
+            }
+          >
+            <AuthPage />
+          </Suspense>
+        }
+      />
+      <Route
+        path="/"
+        element={
+          <RequireAuth>
+            <AppLayout />
+          </RequireAuth>
+        }
+      >
         <Route index element={<DashboardPage />} />
         <Route
           path="chat"
@@ -196,14 +228,6 @@ export const AppRoutes: React.FC = () => {
           element={
             <Suspense fallback={<PageFallback />}>
               <DesignSystemPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="auth"
-          element={
-            <Suspense fallback={<PageFallback />}>
-              <AuthPage />
             </Suspense>
           }
         />

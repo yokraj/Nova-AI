@@ -150,4 +150,36 @@ contextBridge.exposeInMainWorld('novaDesktop', {
     status: { authenticated: boolean; usernameOrEmail?: string };
     error?: string;
   }> => ipcRenderer.invoke('nova:auth:logout'),
+
+  toggleCompanionPetWindow: (): Promise<{ ok: boolean; visible: boolean }> =>
+    ipcRenderer.invoke('nova:companion:toggle-pet'),
+
+  setCompanionIgnoreMouse: (ignore: boolean): void => {
+    if (typeof ignore === 'boolean') {
+      ipcRenderer.send('nova:companion:set-ignore-mouse', ignore);
+    }
+  },
+
+  pushCompanionState: (payload: { state: string; label?: string }): void => {
+    if (!payload || typeof payload.state !== 'string') return;
+    ipcRenderer.send('nova:companion:push-state', {
+      state: payload.state,
+      label: typeof payload.label === 'string' ? payload.label.slice(0, 160) : undefined,
+    });
+  },
+
+  onCompanionStateUpdate: (
+    callback: (payload: { state: string; label?: string }) => void
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: { state: string; label?: string }
+    ) => {
+      callback(payload);
+    };
+    ipcRenderer.on('nova:companion:state-update', listener);
+    return () => {
+      ipcRenderer.removeListener('nova:companion:state-update', listener);
+    };
+  },
 });

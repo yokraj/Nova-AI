@@ -32,7 +32,10 @@ export class NativeBridgeClient {
     }
   }
 
-  async executeNative(request: NativeBridgeRequest): Promise<NativeBridgeResponse> {
+  async executeNative(
+    request: NativeBridgeRequest,
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<NativeBridgeResponse> {
     const token = (request.authorization?.sessionToken || '').trim();
     if (!token) {
       return {
@@ -46,8 +49,37 @@ export class NativeBridgeClient {
       };
     }
 
+    const externalSignal = options?.signal;
+    if (externalSignal?.aborted) {
+      return {
+        requestId: request.requestId,
+        status: 'CANCELLED',
+        verification: 'VERIFICATION_FAILED',
+        message: 'Native bridge request cancelled before dispatch.',
+        durationSeconds: 0,
+        errorReason: 'REQUEST_CANCELLED',
+        timestamp: new Date().toISOString(),
+      };
+    }
+
+    const timeoutMs = options?.timeoutMs ?? 10000;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    let timedOut = false;
+    let externallyCancelled = false;
+
+    const onExternalAbort = () => {
+      externallyCancelled = true;
+      controller.abort();
+    };
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    if (typeof timeoutId.unref === 'function') timeoutId.unref();
 
     try {
       const sanitizedAuth = { ...request.authorization };
@@ -65,7 +97,17 @@ export class NativeBridgeClient {
         signal: controller.signal,
       });
 
-      clearTimeout(timeoutId);
+      if (externallyCancelled || externalSignal?.aborted) {
+        return {
+          requestId: request.requestId,
+          status: 'CANCELLED',
+          verification: 'VERIFICATION_FAILED',
+          message: 'Native bridge request cancelled.',
+          durationSeconds: 0,
+          errorReason: 'REQUEST_CANCELLED',
+          timestamp: new Date().toISOString(),
+        };
+      }
 
       if (!response.ok) {
         let errReason = 'HTTP_ERROR';
@@ -95,20 +137,48 @@ export class NativeBridgeClient {
         };
       }
 
-      return await response.json();
+      const data = await response.json();
+      if (externallyCancelled || externalSignal?.aborted) {
+        return {
+          requestId: request.requestId,
+          status: 'CANCELLED',
+          verification: 'VERIFICATION_FAILED',
+          message: 'Native bridge response discarded after cancellation.',
+          durationSeconds: 0,
+          errorReason: 'REQUEST_CANCELLED',
+          timestamp: new Date().toISOString(),
+        };
+      }
+      return data;
     } catch (err: any) {
-      clearTimeout(timeoutId);
-
-      const isTimeout = err?.name === 'AbortError';
+      if (externallyCancelled || externalSignal?.aborted) {
+        return {
+          requestId: request.requestId,
+          status: 'CANCELLED',
+          verification: 'VERIFICATION_FAILED',
+          message: 'Native bridge request cancelled.',
+          durationSeconds: 0,
+          errorReason: 'REQUEST_CANCELLED',
+          timestamp: new Date().toISOString(),
+        };
+      }
+      const isTimeout = timedOut || err?.name === 'AbortError';
       return {
         requestId: request.requestId,
         status: isTimeout ? 'TIMEOUT' : 'FAILED',
         verification: 'VERIFICATION_FAILED',
-        message: isTimeout ? 'Native bridge execution timed out after 10s.' : `Native bridge connection unreachable: ${err?.message}`,
+        message: isTimeout
+          ? `Native bridge execution timed out after ${Math.round(timeoutMs / 1000)}s.`
+          : `Native bridge connection unreachable: ${err?.message}`,
         durationSeconds: 0.1,
         errorReason: isTimeout ? 'TIMEOUT' : 'BRIDGE_UNREACHABLE',
         timestamp: new Date().toISOString(),
       };
+    } finally {
+      clearTimeout(timeoutId);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 

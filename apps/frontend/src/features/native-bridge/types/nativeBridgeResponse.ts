@@ -8,6 +8,7 @@ export type NativeExecutionStatus =
   | 'TARGET_NOT_FOUND'
   | 'PERMISSION_DENIED'
   | 'TIMEOUT'
+  | 'CANCELLED'
   | 'VERIFICATION_FAILED';
 
 export type NativeVerificationState =
@@ -82,6 +83,7 @@ export interface NativeBridgeResponse {
     port?: number;
     interfaceCount?: number;
     processes?: string[];
+    processDetails?: Array<{ name: string; pid: number }>;
     format?: string;
     width?: number;
     height?: number;

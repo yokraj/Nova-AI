@@ -1,11 +1,14 @@
+![NOVA AI — Your Personal AI. Your Desktop. Your Control.](assets/banners/nova-ai-readme-banner.png)
 <div align="center">
   <img src="assets/nova-ai-hero.jpg"
        alt="Nova AI — Your AI-Powered Desktop Partner"
        width="100%">
 </div>
 
+# Nova AI - The Universal AI Operating Layer
 # Nova AI — The Universal AI Operating Layer
 
+Nova AI is an enterprise-grade, application-agnostic operating layer designed to control and understand software environments via natural language, voice commands, screen vision, and automated workflow orchestrations.
 Nova AI is a local-first Windows desktop AI assistant and application-agnostic operating layer designed to understand your screen, listen to your voice, and automate desktop and browser workflows with user-controlled approvals and privacy by default.
 
 ---
@@ -108,6 +111,18 @@ FastAPI interactive docs will automatically become available at: `http://localho
 
 ---
 
+## 6. Project Roadmap
 ## 6. Contributing
 
+- **Phase 1**: Core Backend Foundation (FastAPI, structured logging, error handling, session pooling) - *Completed*
+- **Phase 2**: Backend Database Entities, Migrations, and JWT Auths.
+- **Phase 3**: Desktop UI Shell, Voice command routing, and STT pipelines.
+- **Phase 4**: RAG document ingestion, Qdrant search indices, and Vision screen recognition adapters.
+- **Phase 5**: Multi-agent orchestration and low-level browser automation engine.
+
+---
+
+## 7. Contributing
+
+We welcome community contributions. Please review our [Engineering Guidelines](file:///C:/Projects/Nova-AI/docs/ENGINEERING_GUIDELINES.md) to understand project standards, git naming conventions, and review cycles before opening pull requests.
 We welcome community contributions. Please review our [Engineering Guidelines](docs/ENGINEERING_GUIDELINES.md) to understand project standards, git naming conventions, and review cycles before opening pull requests.

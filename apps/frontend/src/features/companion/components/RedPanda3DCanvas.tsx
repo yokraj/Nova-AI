@@ -15,7 +15,7 @@ interface RedPandaModelProps {
   onClick?: () => void;
 }
 
-const MODEL_URL = '/models/red_panda.glb';
+const MODEL_URL = './models/red_panda.glb';
 
 const RedPandaModel: React.FC<RedPandaModelProps> = ({
   activeClip,

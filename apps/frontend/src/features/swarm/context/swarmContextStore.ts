@@ -14,6 +14,7 @@ const DEFAULT_MAX_TOTAL_CHARS = 1500;
 
 export class SwarmContextStore {
   private context: SwarmContext;
+  private verifiedTaskIds = new Set<string>();
 
   constructor(missionId: string, goal: string) {
     this.context = {
@@ -28,9 +29,42 @@ export class SwarmContextStore {
     };
   }
 
-  recordTaskOutput(taskId: string, outputSummary: string): void {
+  recordTaskOutput(
+    taskId: string,
+    outputSummary: string,
+    options?: { verified?: boolean }
+  ): void {
     this.context.taskOutputs[taskId] = outputSummary;
     this.context.sharedFindings.push(`[Task ${taskId}]: ${outputSummary}`);
+    if (options?.verified === false) {
+      this.verifiedTaskIds.delete(taskId);
+    } else {
+      this.verifiedTaskIds.add(taskId);
+    }
+  }
+
+  hasVerifiedOutput(taskId: string): boolean {
+    return (
+      this.verifiedTaskIds.has(taskId) &&
+      typeof this.context.taskOutputs[taskId] === 'string'
+    );
+  }
+
+  getBoundedDependencyOutput(
+    depId: string,
+    maxChars: number = DEFAULT_MAX_DEP_CHARS,
+    options?: { verifiedOnly?: boolean }
+  ): { value: string; truncated: boolean } | null {
+    if (options?.verifiedOnly && !this.verifiedTaskIds.has(depId)) {
+      return null;
+    }
+    const raw = this.context.taskOutputs[depId];
+    if (typeof raw !== 'string') return null;
+    if (raw.length <= maxChars) {
+      return { value: raw, truncated: false };
+    }
+    const limit = Math.max(0, maxChars - 3);
+    return { value: `${raw.slice(0, limit)}...`, truncated: true };
   }
 
   addWarning(warningText: string): void {
@@ -52,12 +86,14 @@ export class SwarmContextStore {
   buildTaskContext(
     task: Pick<SwarmTask, 'taskId' | 'description' | 'assignedAgentId' | 'assignedAgentName' | 'dependencies'>,
     maxCharsPerDep: number = DEFAULT_MAX_DEP_CHARS,
-    maxTotalChars: number = DEFAULT_MAX_TOTAL_CHARS
+    maxTotalChars: number = DEFAULT_MAX_TOTAL_CHARS,
+    options?: { verifiedOnly?: boolean }
   ): ScopedTaskContext {
     const dependencyOutputs: Record<string, string> = {};
     let totalChars = 0;
 
     for (const depId of task.dependencies) {
+      if (options?.verifiedOnly && !this.verifiedTaskIds.has(depId)) continue;
       const raw = this.context.taskOutputs[depId];
       if (typeof raw !== 'string') continue;
       if (totalChars >= maxTotalChars) break;

@@ -33,11 +33,14 @@ export type SwarmApprovalHandler = (
 export interface SwarmOrchestratorOptions {
   approvalHandler?: SwarmApprovalHandler;
   approvalTimeoutMs?: number;
+  taskTimeoutMs?: number;
+  maxConcurrency?: number;
   maxTaskRetries?: number;
   useLocalLlmPlanner?: boolean;
   allowDeterministicFallback?: boolean;
   llmPlanner?: SwarmLlmPlanner;
   memoryBridge?: SwarmMemoryBridge;
+  onTraceEvent?: (event: SwarmTraceEvent) => void;
 }
 
 import {
@@ -48,11 +51,15 @@ import {
 import { SwarmLlmPlanner } from '../planner/swarmLlmPlanner';
 import { verifySwarmTaskResult } from '../verification/swarmResultVerifier';
 import { SwarmMemoryBridge } from '../context/swarmMemoryBridge';
+import { SwarmTraceCollector, SwarmTraceEvent } from '../observability/swarmTrace';
 
 export { getSwarmToolRiskLevel, SWARM_TOOL_RISK_POLICY };
 
 const DEFAULT_MAX_TASK_RETRIES = 2;
 const DEFAULT_APPROVAL_TIMEOUT_MS = 60_000;
+const DEFAULT_TASK_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_CONCURRENCY = 4;
+const MAX_ALLOWED_CONCURRENCY = 10;
 
 export class SwarmOrchestrator {
   private agentSelector = new SwarmAgentSelector();
@@ -68,14 +75,20 @@ export class SwarmOrchestrator {
   private budget = new ExecutionBudget({ maxSteps: 30 });
   private approvalHandler?: SwarmApprovalHandler;
   private approvalTimeoutMs: number;
+  private taskTimeoutMs: number;
+  private maxConcurrency: number;
   private maxTaskRetries: number;
   private useLocalLlmPlanner: boolean;
   private allowDeterministicFallback?: boolean;
   private llmPlanner: SwarmLlmPlanner;
   private memoryBridge?: SwarmMemoryBridge;
+  private onTraceEvent?: (event: SwarmTraceEvent) => void;
 
   private events: SwarmEvent[] = [];
   private isCancelled = false;
+  private runAbortController: AbortController | null = null;
+  private activeTaskControllers = new Map<string, AbortController>();
+  private traceCollector: SwarmTraceCollector | null = null;
 
   constructor(
     sessionTokenProvider?: () => string | undefined,
@@ -85,15 +98,26 @@ export class SwarmOrchestrator {
     this.toolExecutor = new ToolExecutor(sessionTokenProvider, approvalTokenProvider);
     this.approvalHandler = options?.approvalHandler;
     this.approvalTimeoutMs = options?.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
+    this.taskTimeoutMs = Math.max(10, options?.taskTimeoutMs ?? DEFAULT_TASK_TIMEOUT_MS);
+    this.maxConcurrency = Math.min(
+      Math.max(1, Math.floor(options?.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY)),
+      MAX_ALLOWED_CONCURRENCY
+    );
     this.maxTaskRetries = options?.maxTaskRetries ?? DEFAULT_MAX_TASK_RETRIES;
     this.useLocalLlmPlanner = options?.useLocalLlmPlanner ?? false;
     this.allowDeterministicFallback = options?.allowDeterministicFallback;
     this.llmPlanner = options?.llmPlanner ?? new SwarmLlmPlanner();
     this.memoryBridge = options?.memoryBridge;
+    this.onTraceEvent = options?.onTraceEvent;
   }
 
   cancelSwarm(): void {
+    if (this.isCancelled) return; // Idempotent repeated cancellation
     this.isCancelled = true;
+    this.runAbortController?.abort();
+    for (const ctrl of this.activeTaskControllers.values()) {
+      ctrl.abort();
+    }
     this.recordEvent('CANCELLED', 'Swarm execution cancelled by operator.');
   }
 
@@ -112,8 +136,19 @@ export class SwarmOrchestrator {
   async executeSwarmGoal(goal: string): Promise<SwarmResult> {
     const startedAt = Date.now();
     this.events = [];
+    this.communicator.reset();
     this.isCancelled = false;
+    this.runAbortController = new AbortController();
+    this.activeTaskControllers.clear();
     const missionId = `mission-${Date.now()}`;
+    const swarmId = `swarm-${Date.now()}`;
+    this.traceCollector = new SwarmTraceCollector(swarmId, undefined, this.onTraceEvent);
+    const trace = this.traceCollector;
+    trace.record({
+      eventType: 'RUN_CREATED',
+      status: 'PLANNING',
+      message: `Swarm run created for goal: "${goal}"`,
+    });
 
     this.recordEvent('PLANNING', `Initiating Multi-Agent Swarm Collaboration for goal: "${goal}"`);
 
@@ -171,37 +206,84 @@ export class SwarmOrchestrator {
       this.recordEvent('PLANNING', `Decomposed goal into ${tasks.length} atomic DAG tasks.`);
     }
 
-    // Step 2.5: Strict Plan Schema & DAG Validation (fail closed)
+    // Step 2.5: Strict Plan Schema, Agent Capability & DAG Validation (fail closed)
     const validation = validateSwarmPlan(
       { tasks, dependencies },
-      agents.map((a) => a.agentId)
+      agents.map((a) => a.agentId),
+      { agents, enforceAgentCapabilities: true }
     );
     if (!validation.valid) {
       const details = validation.errors.map((e) => `${e.code}${e.taskId ? ` (${e.taskId})` : ''}: ${e.message}`).join('; ');
+      trace.record({
+        eventType: 'PLAN_INVALID',
+        status: 'FAILED',
+        message: `Plan validation failed: ${details}`,
+        metadata: { errors: validation.errors.map((e) => e.code) },
+      });
+      trace.record({
+        eventType: 'RUN_FAILED',
+        status: 'FAILED',
+        message: 'Swarm run aborted due to invalid plan.',
+      });
       this.recordEvent('FAILED', `Plan validation failed (PLAN_VALIDATION_FAILED): ${details}`);
       for (const t of tasks) {
         t.state = 'CANCELLED';
         t.errorReason = 'PLAN_VALIDATION_FAILED';
       }
       const contextStore = new SwarmContextStore(missionId, goal);
-      return this.synthesizer.synthesizeSwarmResult(
-        `swarm-${Date.now()}`,
+      const invalidRes = this.synthesizer.synthesizeSwarmResult(
+        swarmId,
         missionId,
         goal,
         tasks,
         contextStore.getContext(),
         this.events,
         this.communicator.getMessages(),
-        Date.now() - startedAt
+        (Date.now() - startedAt) / 1000
       );
+      return {
+        ...invalidRes,
+        handoffs: this.communicator.getHandoffs(),
+        trace: trace.getEvents(),
+        executionWaves: [],
+      };
     }
+
+    trace.record({
+      eventType: 'PLAN_VALIDATED',
+      status: 'PLANNING',
+      message: `Plan validated: ${tasks.length} task(s) across ${validation.executionWaves.length} execution wave(s).`,
+      metadata: {
+        taskCount: tasks.length,
+        waveCount: validation.executionWaves.length,
+        executionWaves: validation.executionWaves,
+      },
+    });
+    for (const task of tasks) {
+      trace.record({
+        eventType: 'AGENT_ASSIGNED',
+        status: 'PLANNING',
+        taskId: task.taskId,
+        agentId: task.assignedAgentId,
+        message: `Assigned "${task.title}" to ${task.assignedAgentName}.`,
+        metadata: { toolName: task.toolName, dependencies: task.dependencies },
+      });
+    }
+    const waveByTaskId = new Map<string, number>();
+    validation.executionWaves.forEach((wave, idx) => {
+      for (const id of wave) waveByTaskId.set(id, idx + 1);
+    });
 
     const contextStore = new SwarmContextStore(missionId, goal);
     const taskRetries = new Map<string, number>();
+    const agentById = new Map(agents.map((a) => [a.agentId, a]));
+    const taskById = new Map(tasks.map((task) => [task.taskId, task]));
+    const activeTaskOwners = new Map<string, string>();
+    const completedTaskIds = new Set<string>();
 
     // Initial Plan State
     const plan: SwarmExecutionPlan = {
-      swarmId: `swarm-${Date.now()}`,
+      swarmId,
       missionId,
       goal,
       status: 'RUNNING',
@@ -214,11 +296,23 @@ export class SwarmOrchestrator {
       createdAt: new Date().toISOString(),
       startedAt: new Date().toISOString(),
     };
+    trace.record({
+      eventType: 'RUN_STARTED',
+      status: 'RUNNING',
+      message: `Swarm run started with maxConcurrency=${this.maxConcurrency}.`,
+      metadata: { maxConcurrency: this.maxConcurrency, taskTimeoutMs: this.taskTimeoutMs },
+    });
 
     // Step 3: Execution Loop via Parallel / Dependency Scheduler
     while (!this.scheduler.isSwarmComplete(plan.tasks)) {
       if (this.isCancelled) {
-        return this.synthesizer.synthesizeSwarmResult(
+        for (const t of plan.tasks) {
+          if (t.state !== 'COMPLETED' && t.state !== 'FAILED' && t.state !== 'CANCELLED') {
+            t.state = 'CANCELLED';
+            t.errorReason = 'RUN_CANCELLED';
+          }
+        }
+        const cancelledRes = this.synthesizer.synthesizeSwarmResult(
           plan.swarmId,
           missionId,
           goal,
@@ -226,32 +320,146 @@ export class SwarmOrchestrator {
           contextStore.getContext(),
           this.events,
           this.communicator.getMessages(),
-          (Date.now() - startedAt) / 1000
+          (Date.now() - startedAt) / 1000,
+          'CANCELLED'
         );
+        return { ...cancelledRes, handoffs: this.communicator.getHandoffs() };
       }
 
-      const readyTasks = this.scheduler.getReadyTasks(plan.tasks);
+      const readyTasks = this.scheduler
+        .getReadyTasks(plan.tasks)
+        .sort((a, b) => (a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0));
 
       if (readyTasks.length === 0) {
         // No ready tasks remaining while incomplete indicates blocked dependency failure
+        for (const t of plan.tasks) {
+          if (t.state !== 'COMPLETED' && t.state !== 'FAILED' && t.state !== 'CANCELLED') {
+            t.state = 'FAILED';
+            t.errorReason = 'HANDOFF_FAILED';
+            trace.record({
+              eventType: 'TASK_BLOCKED',
+              status: 'FAILED',
+              taskId: t.taskId,
+              agentId: t.assignedAgentId,
+              message: `Task "${t.title}" blocked (HANDOFF_FAILED): upstream dependency incomplete.`,
+              metadata: { reason: 'HANDOFF_FAILED', wave: waveByTaskId.get(t.taskId) },
+            });
+            this.communicator.sendMessage(
+              t.assignedAgentId,
+              t.assignedAgentName,
+              'AGENT_BLOCKED',
+              `Task "${t.title}" blocked because one or more required upstream dependencies did not complete with verified output.`
+            );
+            this.recordEvent(
+              'FAILED',
+              `Task "${t.title}" blocked (HANDOFF_FAILED): upstream dependency incomplete.`,
+              t.taskId,
+              t.assignedAgentId
+            );
+          }
+        }
         break;
       }
 
-      // Execute ready tasks in parallel
-      const taskPromises = readyTasks.map(async (t) => {
+      // Execute ready tasks in bounded concurrent batches
+      const runSingleTask = async (t: (typeof readyTasks)[number]) => {
+        // Duplicate execution & conflicting task ownership guard
+        if (completedTaskIds.has(t.taskId)) {
+          return;
+        }
+        const existingOwner = activeTaskOwners.get(t.taskId);
+        if (existingOwner) {
+          if (existingOwner !== t.assignedAgentId) {
+            t.state = 'FAILED';
+            t.errorReason = 'TASK_OWNERSHIP_CONFLICT';
+            const warning = `Ownership conflict for task "${t.taskId}": already owned by ${existingOwner}, attempted by ${t.assignedAgentId}.`;
+            contextStore.addWarning(warning);
+            this.communicator.sendMessage(t.assignedAgentId, t.assignedAgentName, 'AGENT_WARNING', warning, existingOwner);
+            this.recordEvent('FAILED', warning, t.taskId, t.assignedAgentId);
+          }
+          return;
+        }
+
+        // Agent availability guard (fail closed — never fabricate capability)
+        const assignedAgent = agentById.get(t.assignedAgentId);
+        if (!assignedAgent || !assignedAgent.isAvailable) {
+          t.state = 'FAILED';
+          t.errorReason = 'AGENT_UNAVAILABLE';
+          const reason = `Assigned agent "${t.assignedAgentId}" is unavailable for task "${t.title}".`;
+          contextStore.addWarning(reason);
+          this.communicator.sendMessage(t.assignedAgentId, t.assignedAgentName, 'AGENT_WARNING', reason);
+          this.recordEvent('FAILED', reason, t.taskId, t.assignedAgentId);
+          return;
+        }
+
+        // Dependency & verified handoff guard
+        if (t.dependencies.length > 0) {
+          for (const depId of t.dependencies) {
+            const depTask = taskById.get(depId);
+            if (!depTask || depTask.state !== 'COMPLETED' || !contextStore.hasVerifiedOutput(depId)) {
+              t.state = 'FAILED';
+              t.errorReason = 'HANDOFF_FAILED';
+              const reason = `Upstream handoff failed for task "${t.title}": dependency "${depId}" has no verified output.`;
+              contextStore.addWarning(reason);
+              trace.record({
+                eventType: 'TASK_BLOCKED',
+                status: 'FAILED',
+                taskId: t.taskId,
+                agentId: t.assignedAgentId,
+                message: reason,
+                metadata: { blockedBy: depId, reason: 'HANDOFF_FAILED', wave: waveByTaskId.get(t.taskId) },
+              });
+              this.communicator.sendMessage(t.assignedAgentId, t.assignedAgentName, 'AGENT_BLOCKED', reason);
+              this.recordEvent('FAILED', reason, t.taskId, t.assignedAgentId);
+              return;
+            }
+          }
+          for (const depId of t.dependencies) {
+            const depTask = taskById.get(depId)!;
+            const bounded = contextStore.getBoundedDependencyOutput(depId, 400, { verifiedOnly: true });
+            if (bounded) {
+              const handoff = this.communicator.sendHandoff({
+                sourceTaskId: depId,
+                targetTaskId: t.taskId,
+                fromAgentId: depTask.assignedAgentId,
+                fromAgentName: depTask.assignedAgentName,
+                toAgentId: t.assignedAgentId,
+                toAgentName: t.assignedAgentName,
+                outputSummary: bounded.value,
+                verified: true,
+                truncated: bounded.truncated,
+              });
+              trace.record({
+                eventType: 'AGENT_HANDOFF',
+                status: 'INFO',
+                taskId: t.taskId,
+                agentId: t.assignedAgentId,
+                message: `Verified handoff ${depId} -> ${t.taskId} (${depTask.assignedAgentId} -> ${t.assignedAgentId}).`,
+                metadata: {
+                  handoffId: handoff.handoffId,
+                  sourceTaskId: depId,
+                  fromAgentId: depTask.assignedAgentId,
+                  verified: true,
+                  truncated: bounded.truncated,
+                },
+              });
+            }
+          }
+        }
+
+        activeTaskOwners.set(t.taskId, t.assignedAgentId);
+        try {
         t.state = 'RUNNING';
         t.startedAt = new Date().toISOString();
-        const scopedContext = contextStore.buildTaskContext(t);
-        const depCount = Object.keys(scopedContext.dependencyOutputs).length;
-        if (depCount > 0) {
-          this.communicator.sendMessage(
-            t.assignedAgentId,
-            t.assignedAgentName,
-            'AGENT_HANDOFF',
-            `Received bounded context from ${depCount} upstream task(s).`,
-            scopedContext
-          );
-        }
+        contextStore.buildTaskContext(t, 400, 1500, { verifiedOnly: true });
+        trace.record({
+          eventType: 'TASK_STARTED',
+          status: 'RUNNING',
+          taskId: t.taskId,
+          agentId: t.assignedAgentId,
+          message: `Started "${t.title}" (${t.assignedAgentName}).`,
+          metadata: { wave: waveByTaskId.get(t.taskId), toolName: t.toolName },
+        });
         this.recordEvent('RUNNING', `Agent "${t.assignedAgentName}" started task: ${t.title}`, t.taskId, t.assignedAgentId);
 
         // Tool Permission Check
@@ -265,6 +473,14 @@ export class SwarmOrchestrator {
 
           if (perm.requiresApproval) {
             t.state = 'AWAITING_APPROVAL';
+            trace.record({
+              eventType: 'APPROVAL_REQUESTED',
+              status: 'AWAITING_APPROVAL',
+              taskId: t.taskId,
+              agentId: t.assignedAgentId,
+              message: `Approval requested for "${t.title}": ${perm.reason}`,
+              metadata: { toolName: t.toolName, wave: waveByTaskId.get(t.taskId) },
+            });
             this.recordEvent('AWAITING_APPROVAL', `Task "${t.title}" requires user approval: ${perm.reason}`, t.taskId, t.assignedAgentId);
             this.communicator.sendMessage(t.assignedAgentId, t.assignedAgentName, 'AGENT_APPROVAL_REQUIRED', perm.reason);
 
@@ -301,6 +517,14 @@ export class SwarmOrchestrator {
               const msg = err instanceof Error ? err.message : 'APPROVAL_ERROR';
               t.state = 'FAILED';
               t.errorReason = msg === 'APPROVAL_TIMEOUT' ? 'APPROVAL_TIMEOUT' : 'APPROVAL_ERROR';
+              trace.record({
+                eventType: msg === 'APPROVAL_TIMEOUT' ? 'APPROVAL_TIMEOUT' : 'TASK_FAILED',
+                status: 'FAILED',
+                taskId: t.taskId,
+                agentId: t.assignedAgentId,
+                message: `Task "${t.title}" blocked (${t.errorReason}).`,
+                metadata: { errorReason: t.errorReason },
+              });
               this.recordEvent('FAILED', `Task "${t.title}" blocked (${t.errorReason}).`, t.taskId, t.assignedAgentId);
               return;
             }
@@ -308,6 +532,14 @@ export class SwarmOrchestrator {
             if (this.isCancelled || !decision || !decision.approved) {
               t.state = 'FAILED';
               t.errorReason = this.isCancelled ? 'APPROVAL_CANCELLED' : 'APPROVAL_REJECTED';
+              trace.record({
+                eventType: this.isCancelled ? 'TASK_CANCELLED' : 'APPROVAL_REJECTED',
+                status: this.isCancelled ? 'CANCELLED' : 'FAILED',
+                taskId: t.taskId,
+                agentId: t.assignedAgentId,
+                message: `Task "${t.title}" not executed (${t.errorReason}).`,
+                metadata: { errorReason: t.errorReason },
+              });
               this.recordEvent(
                 'FAILED',
                 `Task "${t.title}" not executed (${t.errorReason}${decision?.reason ? `: ${decision.reason}` : ''}).`,
@@ -316,6 +548,14 @@ export class SwarmOrchestrator {
               );
               return;
             }
+            trace.record({
+              eventType: 'APPROVAL_APPROVED',
+              status: 'INFO',
+              taskId: t.taskId,
+              agentId: t.assignedAgentId,
+              message: `Approval granted for "${t.title}".`,
+              metadata: { toolName: t.toolName },
+            });
           }
 
           const budgetCheck = this.budget.incrementStep();
@@ -326,24 +566,114 @@ export class SwarmOrchestrator {
             return;
           }
 
-          // Execute Tool
-          const toolRes = await this.toolExecutor.executeTool({
-            callId: `call-${t.taskId}`,
-            toolName: t.toolName,
-            arguments: t.toolArguments || {},
-          });
+          // Check cancellation immediately before starting tool execution
+          if (this.isCancelled) {
+            t.state = 'CANCELLED';
+            t.errorReason = 'RUN_CANCELLED';
+            this.recordEvent('CANCELLED', `Task "${t.title}" cancelled before execution.`, t.taskId, t.assignedAgentId);
+            return;
+          }
+
+          // Execute Tool with linked per-task AbortSignal and bounded timeout
+          const taskController = new AbortController();
+          this.activeTaskControllers.set(t.taskId, taskController);
+          let taskTimedOut = false;
+          const onRunAbort = () => taskController.abort();
+          this.runAbortController?.signal.addEventListener('abort', onRunAbort, { once: true });
+
+          let toolTimer: ReturnType<typeof setTimeout> | undefined;
+          let toolRes: Awaited<ReturnType<ToolExecutor['executeTool']>>;
+          try {
+            toolRes = await Promise.race([
+              this.toolExecutor.executeTool(
+                {
+                  callId: `call-${t.taskId}`,
+                  toolName: t.toolName,
+                  arguments: t.toolArguments || {},
+                },
+                { signal: taskController.signal }
+              ),
+              new Promise<Awaited<ReturnType<ToolExecutor['executeTool']>>>((_, reject) => {
+                toolTimer = setTimeout(() => {
+                  taskTimedOut = true;
+                  taskController.abort();
+                  reject(new Error('TASK_EXECUTION_TIMEOUT'));
+                }, this.taskTimeoutMs);
+                if (typeof toolTimer.unref === 'function') toolTimer.unref();
+              }),
+            ]);
+          } finally {
+            if (toolTimer) clearTimeout(toolTimer);
+            this.runAbortController?.signal.removeEventListener('abort', onRunAbort);
+            this.activeTaskControllers.delete(t.taskId);
+          }
+
+          // Prevent late responses from overwriting cancelled or timed-out state
+          if (taskTimedOut) {
+            t.state = 'FAILED';
+            t.errorReason = 'TASK_EXECUTION_TIMEOUT';
+            trace.record({
+              eventType: 'TASK_TIMEOUT',
+              status: 'FAILED',
+              taskId: t.taskId,
+              agentId: t.assignedAgentId,
+              message: `Task "${t.title}" timed out after ${this.taskTimeoutMs}ms.`,
+              metadata: { errorReason: 'TASK_EXECUTION_TIMEOUT', timeoutMs: this.taskTimeoutMs },
+            });
+            this.recordEvent('FAILED', `Task "${t.title}" timed out (TASK_EXECUTION_TIMEOUT).`, t.taskId, t.assignedAgentId);
+            return;
+          }
+          if (this.isCancelled || taskController.signal.aborted) {
+            t.state = 'CANCELLED';
+            t.errorReason = 'RUN_CANCELLED';
+            trace.record({
+              eventType: 'TASK_CANCELLED',
+              status: 'CANCELLED',
+              taskId: t.taskId,
+              agentId: t.assignedAgentId,
+              message: `Task "${t.title}" cancelled (late response ignored).`,
+              metadata: { errorReason: 'RUN_CANCELLED' },
+            });
+            this.recordEvent('CANCELLED', `Task "${t.title}" cancelled (late response ignored).`, t.taskId, t.assignedAgentId);
+            return;
+          }
 
           const verification = verifySwarmTaskResult(t, toolRes);
+          trace.record({
+            eventType: 'VERIFICATION_RESULT',
+            status: verification.status === 'VERIFIED' ? 'INFO' : 'FAILED',
+            taskId: t.taskId,
+            agentId: t.assignedAgentId,
+            message: `Verification ${verification.status} for "${t.title}".`,
+            metadata: { verificationStatus: verification.status, reason: verification.reason },
+          });
           if (toolRes.success && verification.status === 'VERIFIED') {
             t.state = 'COMPLETED';
             t.completedAt = new Date().toISOString();
             t.outputSummary = verification.evidenceSummary || toolRes.observationSummary || 'Task completed successfully.';
-            contextStore.recordTaskOutput(t.taskId, t.outputSummary);
+            completedTaskIds.add(t.taskId);
+            contextStore.recordTaskOutput(t.taskId, t.outputSummary, { verified: true });
+            trace.record({
+              eventType: 'TASK_COMPLETED',
+              status: 'COMPLETED',
+              taskId: t.taskId,
+              agentId: t.assignedAgentId,
+              message: `Completed "${t.title}".`,
+              metadata: { wave: waveByTaskId.get(t.taskId), verified: true },
+            });
             this.communicator.sendMessage(t.assignedAgentId, t.assignedAgentName, 'AGENT_RESULT', t.outputSummary);
             this.recordEvent('RUNNING', `Task completed: ${t.title} (${t.outputSummary})`, t.taskId, t.assignedAgentId);
           } else if (toolRes.success && verification.status !== 'VERIFIED') {
             t.state = 'FAILED';
             t.errorReason = `VERIFICATION_${verification.status}: ${verification.reason}`;
+            trace.record({
+              eventType: 'TASK_FAILED',
+              status: 'FAILED',
+              taskId: t.taskId,
+              agentId: t.assignedAgentId,
+              message: `Task verification failed at "${t.title}": ${t.errorReason}`,
+              metadata: { errorReason: t.errorReason, wave: waveByTaskId.get(t.taskId) },
+            });
             this.recordEvent(
               'FAILED',
               `Task verification failed at "${t.title}": ${t.errorReason}`,
@@ -355,10 +685,18 @@ export class SwarmOrchestrator {
             t.state = 'FAILED';
             t.errorReason = toolRes.errorReason || 'Tool execution failed.';
             const isNonRetryableError =
-              /MISSING_BRIDGE_SESSION|MISSING_APPROVAL_TOKEN|APPROVAL_ARGS_MISMATCH|MISSING_OWNER_IDENTITY|APPROVAL_REJECTED|APPROVAL_TIMEOUT|APPROVAL_CANCELLED|PROCESS_ENUMERATION_TIMEOUT|DENIED|UNAUTHORIZED|FORBIDDEN|APPROVAL_REQUIRED/i.test(
+              /MISSING_BRIDGE_SESSION|MISSING_APPROVAL_TOKEN|APPROVAL_ARGS_MISMATCH|MISSING_OWNER_IDENTITY|APPROVAL_REJECTED|APPROVAL_TIMEOUT|APPROVAL_CANCELLED|PROCESS_ENUMERATION_TIMEOUT|PROCESS_ENUMERATION_CANCELLED|TASK_EXECUTION_TIMEOUT|REQUEST_CANCELLED|RUN_CANCELLED|TIMEOUT|DENIED|UNAUTHORIZED|FORBIDDEN|APPROVAL_REQUIRED/i.test(
                 t.errorReason
               );
             if (isNonRetryableError) {
+              trace.record({
+                eventType: 'TASK_FAILED',
+                status: 'FAILED',
+                taskId: t.taskId,
+                agentId: t.assignedAgentId,
+                message: `Non-retryable failure at "${t.title}": ${t.errorReason}`,
+                metadata: { errorReason: t.errorReason, wave: waveByTaskId.get(t.taskId) },
+              });
               this.recordEvent(
                 'FAILED',
                 `Non-retryable failure at "${t.title}": ${t.errorReason}`,
@@ -369,6 +707,22 @@ export class SwarmOrchestrator {
             }
             const usedRetries = taskRetries.get(t.taskId) ?? 0;
             if (usedRetries >= this.maxTaskRetries) {
+              trace.record({
+                eventType: 'TASK_RETRY_EXHAUSTED',
+                status: 'FAILED',
+                taskId: t.taskId,
+                agentId: t.assignedAgentId,
+                message: `Retry limit reached (${usedRetries}/${this.maxTaskRetries}) at "${t.title}": ${t.errorReason}`,
+                metadata: { attempts: usedRetries, maxRetries: this.maxTaskRetries, errorReason: t.errorReason },
+              });
+              trace.record({
+                eventType: 'TASK_FAILED',
+                status: 'FAILED',
+                taskId: t.taskId,
+                agentId: t.assignedAgentId,
+                message: `Task "${t.title}" permanently failed: ${t.errorReason}`,
+                metadata: { errorReason: t.errorReason, wave: waveByTaskId.get(t.taskId) },
+              });
               this.recordEvent(
                 'FAILED',
                 `Retry limit reached (${usedRetries}/${this.maxTaskRetries}) at "${t.title}": ${t.errorReason}`,
@@ -382,8 +736,24 @@ export class SwarmOrchestrator {
             const recStrategy = this.recoveryManager.handleTaskFailure(t, t.errorReason);
             if (recStrategy === 'RETRY_TASK') {
               taskRetries.set(t.taskId, usedRetries + 1);
+              trace.record({
+                eventType: 'TASK_RETRY',
+                status: 'RECOVERING',
+                taskId: t.taskId,
+                agentId: t.assignedAgentId,
+                message: `Scheduling retry ${usedRetries + 1}/${this.maxTaskRetries} for "${t.title}".`,
+                metadata: { attempt: usedRetries + 1, maxRetries: this.maxTaskRetries, errorReason: t.errorReason },
+              });
               t.state = 'WAITING'; // Retry on next iteration
             } else if (recStrategy === 'ABORT_SWARM') {
+              trace.record({
+                eventType: 'TASK_FAILED',
+                status: 'FAILED',
+                taskId: t.taskId,
+                agentId: t.assignedAgentId,
+                message: `Unrecoverable task failure at "${t.title}".`,
+                metadata: { errorReason: t.errorReason },
+              });
               this.recordEvent('FAILED', `Unrecoverable task failure at "${t.title}".`, t.taskId, t.assignedAgentId);
             }
           }
@@ -391,11 +761,40 @@ export class SwarmOrchestrator {
           t.state = 'COMPLETED';
           t.completedAt = new Date().toISOString();
           t.outputSummary = 'Task completed without tool execution.';
-          contextStore.recordTaskOutput(t.taskId, t.outputSummary);
+          completedTaskIds.add(t.taskId);
+          contextStore.recordTaskOutput(t.taskId, t.outputSummary, { verified: true });
+          trace.record({
+            eventType: 'TASK_COMPLETED',
+            status: 'COMPLETED',
+            taskId: t.taskId,
+            agentId: t.assignedAgentId,
+            message: `Completed "${t.title}" (no tool execution).`,
+            metadata: { wave: waveByTaskId.get(t.taskId), verified: true },
+          });
         }
-      });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'TASK_EXECUTION_EXCEPTION';
+          t.state = 'FAILED';
+          t.errorReason = msg === 'TASK_EXECUTION_TIMEOUT' ? 'TASK_EXECUTION_TIMEOUT' : msg;
+          trace.record({
+            eventType: msg === 'TASK_EXECUTION_TIMEOUT' ? 'TASK_TIMEOUT' : 'TASK_FAILED',
+            status: 'FAILED',
+            taskId: t.taskId,
+            agentId: t.assignedAgentId,
+            message: `Task "${t.title}" failed (${t.errorReason}).`,
+            metadata: { errorReason: t.errorReason, wave: waveByTaskId.get(t.taskId) },
+          });
+          this.recordEvent('FAILED', `Task "${t.title}" failed (${t.errorReason}).`, t.taskId, t.assignedAgentId);
+        } finally {
+          activeTaskOwners.delete(t.taskId);
+        }
+      };
 
-      await Promise.all(taskPromises);
+      for (let i = 0; i < readyTasks.length; i += this.maxConcurrency) {
+        if (this.isCancelled) break;
+        const batch = readyTasks.slice(i, i + this.maxConcurrency);
+        await Promise.all(batch.map((task) => runSingleTask(task)));
+      }
       plan.progress = this.scheduler.calculateProgress(plan.tasks);
     }
 
@@ -412,11 +811,39 @@ export class SwarmOrchestrator {
       contextStore.addConflict(sampleConflict);
     }
 
-    plan.status = plan.tasks.every((t) => t.state === 'COMPLETED') ? 'COMPLETED' : 'FAILED';
+    if (this.isCancelled) {
+      for (const t of plan.tasks) {
+        if (t.state !== 'COMPLETED' && t.state !== 'FAILED' && t.state !== 'CANCELLED') {
+          t.state = 'CANCELLED';
+          t.errorReason = 'RUN_CANCELLED';
+        }
+      }
+    }
+    this.activeTaskControllers.clear();
+    plan.status = this.isCancelled
+      ? 'CANCELLED'
+      : plan.tasks.every((t) => t.state === 'COMPLETED')
+        ? 'COMPLETED'
+        : 'FAILED';
     plan.completedAt = new Date().toISOString();
+    trace.record({
+      eventType:
+        plan.status === 'COMPLETED'
+          ? 'RUN_COMPLETED'
+          : plan.status === 'CANCELLED'
+            ? 'RUN_CANCELLED'
+            : 'RUN_FAILED',
+      status: plan.status,
+      message: `Swarm run finished with status: ${plan.status}.`,
+      metadata: {
+        tasksCompleted: plan.tasks.filter((t) => t.state === 'COMPLETED').length,
+        totalTasks: plan.tasks.length,
+        durationSeconds: (Date.now() - startedAt) / 1000,
+      },
+    });
     this.recordEvent(plan.status, `Multi-Agent Swarm execution finished with status: ${plan.status}`);
 
-    return this.synthesizer.synthesizeSwarmResult(
+    const result = this.synthesizer.synthesizeSwarmResult(
       plan.swarmId,
       missionId,
       goal,
@@ -424,7 +851,14 @@ export class SwarmOrchestrator {
       contextStore.getContext(),
       this.events,
       this.communicator.getMessages(),
-      (Date.now() - startedAt) / 1000
+      (Date.now() - startedAt) / 1000,
+      plan.status
     );
+    return {
+      ...result,
+      handoffs: this.communicator.getHandoffs(),
+      trace: trace.getEvents(),
+      executionWaves: validation.executionWaves,
+    };
   }
 }

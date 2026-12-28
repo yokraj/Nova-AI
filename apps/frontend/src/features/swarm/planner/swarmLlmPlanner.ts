@@ -1,7 +1,7 @@
 import { SwarmAgent, SwarmDependency, SwarmTask } from '../types/swarm';
 import { LocalModelProvider } from '../../ai-runtime/providers/localModelProvider';
 import { ModelConfigStore } from '../../ai-runtime/config/modelConfigStore';
-import { validateSwarmPlan } from './swarmPlanValidator';
+import { SWARM_TOOL_RISK_POLICY, validateSwarmPlan } from './swarmPlanValidator';
 import { SwarmTaskDecomposer } from './swarmTaskDecomposer';
 import { ReadOnlyMemoryItem } from '../context/swarmMemoryBridge';
 
@@ -20,6 +20,8 @@ export interface SwarmPlanOutcome {
   modelUsed?: string;
   tasks: SwarmTask[];
   dependencies: SwarmDependency[];
+  topologicalOrder?: string[];
+  executionWaves?: string[][];
   fallbackReason?: string;
   error?: string;
   timings?: SwarmLlmTimings;
@@ -50,13 +52,19 @@ export class SwarmLlmPlanner {
 
   buildSystemPrompt(agents: SwarmAgent[]): string {
     const rosterLines = agents
-      .map((a) => `- ${a.agentId} (${a.name}, domain: ${a.domain})`)
+      .map((a) => {
+        const supportedTools = a.tools.filter((t) =>
+          Object.prototype.hasOwnProperty.call(SWARM_TOOL_RISK_POLICY, t)
+        );
+        const toolLabel = supportedTools.length > 0 ? supportedTools.join(', ') : 'none';
+        return `- ${a.agentId} (${a.name}, domain: ${a.domain}, available: ${a.isAvailable}, swarmTools: [${toolLabel}])`;
+      })
       .join('\n');
 
     return [
       'You are Nova AI Swarm Task Planner.',
       'Return ONLY a single JSON object with a "tasks" array. No markdown, no explanations.',
-      'Available agents (use exact agentId in assignedAgentId):',
+      'Available agents (use exact agentId in assignedAgentId; prefer agents whose swarmTools include the task tool):',
       rosterLines,
       'Allowed tools and exact JSON schemas (do NOT use any other tool):',
       '- "system.get_info": {}',
@@ -68,7 +76,12 @@ export class SwarmLlmPlanner {
       'Each task object must contain:',
       '{"taskId": "t1", "title": "...", "description": "...", "assignedAgentId": "<agentId>", "toolName": "<allowed tool>", "toolArguments": {...}, "dependencies": []}',
       'Rules:',
-      '- Never invent shell commands, permissions, riskLevel, or approval flags.',
+      '- Decompose complex goals into small, actionable tasks.',
+      '- Leave dependencies as [] for independent tasks so they can run in parallel.',
+      '- Include upstream taskIds in dependencies ONLY when a task truly requires that upstream output.',
+      '- Every task MUST be assigned to an available agent (available: true) whose swarmTools list explicitly includes that task toolName.',
+      '- Never invent shell commands, unsupported tools, permissions, riskLevel, or approval flags.',
+      '- If the goal is vague, impossible, requires tools outside the allowed list, or has no available capable agent, return {"tasks": [], "error": "UNSUPPORTED_GOAL"}.',
       '- Maximum 20 tasks, maximum 10 dependencies per task.',
       '- Dependencies must form an acyclic DAG referencing existing taskId values.',
     ].join('\n');
@@ -278,12 +291,40 @@ export class SwarmLlmPlanner {
           continue;
         }
 
-        // Strict V1.2.1 validation on the raw parsed plan object BEFORE trusting any field
-        const preValidation = validateSwarmPlan(parsed, allowedAgentIds);
+        // Explicitly reject vague/impossible/unsupported goals without fabricating tasks
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          Array.isArray(parsed.tasks) &&
+          parsed.tasks.length === 0 &&
+          typeof parsed.error === 'string' &&
+          parsed.error.trim().length > 0
+        ) {
+          return {
+            ok: false,
+            planningMode: 'FAILED',
+            modelUsed: model,
+            tasks: [],
+            dependencies: [],
+            error: parsed.error.trim(),
+            timings,
+          };
+        }
+
+        // Strict V1.2.1/V1.3.2.1 validation on the raw parsed plan object BEFORE trusting any field
+        const preValidation = validateSwarmPlan(parsed, allowedAgentIds, {
+          agents,
+          enforceAgentCapabilities: true,
+        });
         if (!preValidation.valid) {
-          const summary = preValidation.errors.map((e) => `${e.code}${e.taskId ? `(${e.taskId})` : ''}`).join(', ');
+          const summary = preValidation.errors
+            .map((e) => `${e.code}${e.taskId ? `(${e.taskId})` : ''}`)
+            .join(', ');
+          const detailedHint = preValidation.errors
+            .map((e) => `${e.code}${e.taskId ? `(${e.taskId})` : ''}: ${e.message}`)
+            .join('; ');
           lastError = `PLAN_VALIDATION_FAILED: ${summary}`;
-          correctionHint = summary;
+          correctionHint = detailedHint;
           continue;
         }
 
@@ -294,6 +335,8 @@ export class SwarmLlmPlanner {
           modelUsed: model,
           tasks: normalized.tasks,
           dependencies: normalized.dependencies,
+          topologicalOrder: preValidation.topologicalOrder,
+          executionWaves: preValidation.executionWaves,
           timings,
         };
       } catch (err: any) {

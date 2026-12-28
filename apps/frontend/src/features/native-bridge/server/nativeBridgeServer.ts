@@ -71,6 +71,202 @@ export function computeNativeBridgeArgsHash(
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
+export const PROCESS_ENUMERATION_DEFAULT_TIMEOUT_MS = 8000;
+export const PROCESS_ENUMERATION_MAX_ENTRIES = 100;
+export const PROCESS_ENUMERATION_MAX_BUFFER = 1024 * 1024;
+
+export interface ProcessEntry {
+  name: string;
+  pid: number;
+}
+
+export interface ProcessEnumerationResult {
+  ok: boolean;
+  processes: string[];
+  processDetails: ProcessEntry[];
+  durationMs: number;
+  errorReason?:
+    | 'PROCESS_ENUMERATION_TIMEOUT'
+    | 'PROCESS_ENUMERATION_FAILED'
+    | 'PROCESS_ENUMERATION_CANCELLED';
+  message?: string;
+}
+
+export function parseTasklistCsv(
+  stdout: string,
+  maxEntries: number = PROCESS_ENUMERATION_MAX_ENTRIES
+): { processes: string[]; processDetails: ProcessEntry[] } {
+  const processes: string[] = [];
+  const processDetails: ProcessEntry[] = [];
+  if (!stdout || typeof stdout !== 'string') {
+    return { processes, processDetails };
+  }
+  const cap = Math.max(1, Math.min(maxEntries, PROCESS_ENUMERATION_MAX_ENTRIES));
+  const lines = stdout.split(/\r?\n/);
+  for (const rawLine of lines) {
+    if (processDetails.length >= cap) break;
+    const line = rawLine.trim();
+    if (!line.startsWith('"')) continue;
+    // tasklist /FO CSV /NH format: "Image Name","PID","Session Name","Session#","Mem Usage"
+    const match = line.match(/^"([^"]+)","(\d+)"/);
+    if (!match) continue;
+    const name = match[1].trim();
+    const pid = Number.parseInt(match[2], 10);
+    if (!name || !Number.isFinite(pid) || pid < 0) continue;
+    processes.push(name);
+    processDetails.push({ name, pid });
+  }
+  return { processes, processDetails };
+}
+
+export function runBoundedProcessEnumeration(options?: {
+  timeoutMs?: number;
+  maxEntries?: number;
+  maxBuffer?: number;
+  signal?: AbortSignal;
+  execFileFn?: typeof execFile;
+}): Promise<ProcessEnumerationResult> {
+  const startedAt = Date.now();
+  const timeoutMs = options?.timeoutMs ?? PROCESS_ENUMERATION_DEFAULT_TIMEOUT_MS;
+  const maxEntries = options?.maxEntries ?? PROCESS_ENUMERATION_MAX_ENTRIES;
+  const maxBuffer = options?.maxBuffer ?? PROCESS_ENUMERATION_MAX_BUFFER;
+  const signal = options?.signal;
+  const execFn = options?.execFileFn ?? execFile;
+
+  if (signal?.aborted) {
+    return Promise.resolve({
+      ok: false,
+      processes: [],
+      processDetails: [],
+      durationMs: 0,
+      errorReason: 'PROCESS_ENUMERATION_CANCELLED',
+      message: 'Process enumeration was cancelled before starting.',
+    });
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let child: ReturnType<typeof execFile> | undefined;
+
+    const cleanup = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const finish = (res: ProcessEnumerationResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(res);
+    };
+
+    const onAbort = () => {
+      try {
+        child?.kill();
+      } catch {
+        // ignore kill failures on already-exited subprocess
+      }
+      finish({
+        ok: false,
+        processes: [],
+        processDetails: [],
+        durationMs: Date.now() - startedAt,
+        errorReason: 'PROCESS_ENUMERATION_CANCELLED',
+        message: 'Process enumeration cancelled.',
+      });
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    try {
+      child = execFn(
+        'tasklist.exe',
+        ['/FO', 'CSV', '/NH'],
+        { timeout: timeoutMs, maxBuffer, windowsHide: true },
+        (err, stdout) => {
+          const durationMs = Date.now() - startedAt;
+          if (signal?.aborted) {
+            finish({
+              ok: false,
+              processes: [],
+              processDetails: [],
+              durationMs,
+              errorReason: 'PROCESS_ENUMERATION_CANCELLED',
+              message: 'Process enumeration cancelled.',
+            });
+            return;
+          }
+          const isTimeout = Boolean(
+            err && (err.killed || (err as NodeJS.ErrnoException).code === 'ETIMEDOUT' || err.signal === 'SIGTERM')
+          );
+          if (isTimeout) {
+            finish({
+              ok: false,
+              processes: [],
+              processDetails: [],
+              durationMs,
+              errorReason: 'PROCESS_ENUMERATION_TIMEOUT',
+              message: `Timed out querying Windows tasklist after ${timeoutMs}ms.`,
+            });
+            return;
+          }
+          if (err || !stdout) {
+            finish({
+              ok: false,
+              processes: [],
+              processDetails: [],
+              durationMs,
+              errorReason: 'PROCESS_ENUMERATION_FAILED',
+              message: 'Failed to query Windows tasklist.',
+            });
+            return;
+          }
+          const parsed = parseTasklistCsv(String(stdout), maxEntries);
+          if (parsed.processDetails.length === 0) {
+            finish({
+              ok: false,
+              processes: [],
+              processDetails: [],
+              durationMs,
+              errorReason: 'PROCESS_ENUMERATION_FAILED',
+              message: 'Windows tasklist returned no parseable process entries.',
+            });
+            return;
+          }
+          finish({
+            ok: true,
+            processes: parsed.processes,
+            processDetails: parsed.processDetails,
+            durationMs,
+          });
+        }
+      );
+      child?.on?.('error', () => {
+        finish({
+          ok: false,
+          processes: [],
+          processDetails: [],
+          durationMs: Date.now() - startedAt,
+          errorReason: 'PROCESS_ENUMERATION_FAILED',
+          message: 'Failed to spawn Windows tasklist.',
+        });
+      });
+    } catch {
+      finish({
+        ok: false,
+        processes: [],
+        processDetails: [],
+        durationMs: Date.now() - startedAt,
+        errorReason: 'PROCESS_ENUMERATION_FAILED',
+        message: 'Failed to spawn Windows tasklist.',
+      });
+    }
+  });
+}
+
 export class NativeBridgeServer {
   private server: http.Server | null = null;
   private port = 3001;
@@ -84,6 +280,9 @@ export class NativeBridgeServer {
   private previousSecretGraceUntilMs = 0;
   private tokenCreatedAtMs = Date.now();
   private readonly tokenTtlMs = 4 * 60 * 60 * 1000;
+  private activeProcessEnumeration: Promise<ProcessEnumerationResult> | null = null;
+  private activeProcessEnumController: AbortController | null = null;
+  private activeProcessEnumRefCount = 0;
   private readonly hasPinnedSecret: boolean;
   private approvalSigningSecret: string;
   private backendUrl: string;
@@ -358,6 +557,14 @@ export class NativeBridgeServer {
         }
 
         if (req.method === 'POST' && req.url === '/api/v1/native-execute') {
+          const reqAbortController = new AbortController();
+          const onResClose = () => {
+            if (!res.writableEnded) {
+              reqAbortController.abort();
+            }
+          };
+          res.on('close', onResClose);
+
           let body = '';
           req.on('data', (chunk) => {
             body += chunk.toString();
@@ -368,36 +575,44 @@ export class NativeBridgeServer {
               const requestPayload: NativeBridgeRequest = JSON.parse(body);
               const headerToken = this.extractHeaderToken(req);
               if (!this.verifySessionToken(headerToken)) {
-                res.writeHead(401, { 'Content-Type': 'application/json' });
+                if (!res.writableEnded && !res.destroyed) {
+                  res.writeHead(401, { 'Content-Type': 'application/json' });
+                  res.end(
+                    JSON.stringify({
+                      requestId: requestPayload?.requestId || 'unauth-req',
+                      status: 'DENIED',
+                      verification: 'VERIFICATION_FAILED',
+                      message: 'Unauthorized Native Bridge request: valid header session token required.',
+                      errorReason: 'UNAUTHORIZED_BRIDGE_SESSION',
+                      durationSeconds: 0.01,
+                      timestamp: new Date().toISOString(),
+                    })
+                  );
+                }
+                return;
+              }
+              const response = await this.handleNativeRequest(requestPayload, reqAbortController.signal);
+              if (!res.writableEnded && !res.destroyed) {
+                const httpStatus = response.status === 'DENIED' ? 403 : 200;
+                res.writeHead(httpStatus, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(response));
+              }
+            } catch (err: any) {
+              if (!res.writableEnded && !res.destroyed) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
                 res.end(
                   JSON.stringify({
-                    requestId: requestPayload?.requestId || 'unauth-req',
-                    status: 'DENIED',
+                    requestId: 'error-req',
+                    status: 'INVALID_REQUEST',
                     verification: 'VERIFICATION_FAILED',
-                    message: 'Unauthorized Native Bridge request: valid header session token required.',
-                    errorReason: 'UNAUTHORIZED_BRIDGE_SESSION',
+                    message: `Invalid JSON request: ${err?.message}`,
                     durationSeconds: 0.01,
                     timestamp: new Date().toISOString(),
                   })
                 );
-                return;
               }
-              const response = await this.handleNativeRequest(requestPayload);
-              const httpStatus = response.status === 'DENIED' ? 403 : 200;
-              res.writeHead(httpStatus, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify(response));
-            } catch (err: any) {
-              res.writeHead(400, { 'Content-Type': 'application/json' });
-              res.end(
-                JSON.stringify({
-                  requestId: 'error-req',
-                  status: 'INVALID_REQUEST',
-                  verification: 'VERIFICATION_FAILED',
-                  message: `Invalid JSON request: ${err?.message}`,
-                  durationSeconds: 0.01,
-                  timestamp: new Date().toISOString(),
-                })
-              );
+            } finally {
+              res.removeListener('close', onResClose);
             }
           });
         } else {
@@ -642,8 +857,22 @@ export class NativeBridgeServer {
     }
   }
 
-  async handleNativeRequest(request: NativeBridgeRequest): Promise<NativeBridgeResponse> {
+  async handleNativeRequest(
+    request: NativeBridgeRequest,
+    signal?: AbortSignal
+  ): Promise<NativeBridgeResponse> {
     const startedAt = Date.now();
+    if (signal?.aborted) {
+      return {
+        requestId: request?.requestId || 'cancelled-req',
+        status: 'CANCELLED',
+        verification: 'VERIFICATION_FAILED',
+        message: 'Native Bridge request cancelled before execution.',
+        errorReason: 'REQUEST_CANCELLED',
+        durationSeconds: 0,
+        timestamp: new Date().toISOString(),
+      };
+    }
     const securityCheck = this.securityGuard.validateRequest(request);
 
     if (!securityCheck.valid) {
@@ -680,7 +909,7 @@ export class NativeBridgeServer {
     }
 
     if (request.capability === 'SYSTEM_CONTROL') {
-      return this.handleSystemControl(request, startedAt);
+      return this.handleSystemControl(request, startedAt, signal);
     }
 
     if (request.capability === 'COMPUTER_CONTROL' || request.capability === 'INPUT_CONTROL') {
@@ -1128,7 +1357,11 @@ export class NativeBridgeServer {
     });
   }
 
-  private async handleSystemControl(request: NativeBridgeRequest, startedAt: number): Promise<NativeBridgeResponse> {
+  private async handleSystemControl(
+    request: NativeBridgeRequest,
+    startedAt: number,
+    signal?: AbortSignal
+  ): Promise<NativeBridgeResponse> {
     const action = request.action;
 
     switch (action) {
@@ -1264,66 +1497,105 @@ export class NativeBridgeServer {
 
       case 'LIST_PROCESSES':
       case 'FIND_PROCESS': {
-        return new Promise((resolve) => {
-          let settled = false;
-          const finish = (res: NativeBridgeResponse) => {
-            if (settled) return;
-            settled = true;
-            resolve(res);
+        if (signal?.aborted) {
+          return {
+            requestId: request.requestId,
+            status: 'CANCELLED',
+            verification: 'VERIFICATION_FAILED',
+            errorReason: 'PROCESS_ENUMERATION_CANCELLED',
+            message: 'Process enumeration cancelled before starting.',
+            durationSeconds: (Date.now() - startedAt) / 1000,
+            timestamp: new Date().toISOString(),
           };
+        }
 
-          const child = execFile('tasklist.exe', [], { timeout: 4000, windowsHide: true }, (err, stdout) => {
-            const isTimeout = Boolean(
-              err && (err.killed || (err as NodeJS.ErrnoException).code === 'ETIMEDOUT' || err.signal === 'SIGTERM')
-            );
-            if (isTimeout) {
-              finish({
-                requestId: request.requestId,
-                status: 'FAILED',
-                verification: 'VERIFICATION_FAILED',
-                errorReason: 'PROCESS_ENUMERATION_TIMEOUT',
-                message: 'Timed out querying Windows tasklist after 4000ms.',
-                durationSeconds: (Date.now() - startedAt) / 1000,
-                timestamp: new Date().toISOString(),
-              });
-              return;
-            }
-            if (err || !stdout) {
-              finish({
-                requestId: request.requestId,
-                status: 'FAILED',
-                verification: 'VERIFICATION_FAILED',
-                errorReason: 'PROCESS_ENUMERATION_FAILED',
-                message: 'Failed to query Windows tasklist.',
-                durationSeconds: (Date.now() - startedAt) / 1000,
-                timestamp: new Date().toISOString(),
-              });
-              return;
-            }
-            const lines = stdout.split('\n').slice(3, 25);
-            const procs = lines.map((l) => l.trim().split(/\s+/)[0]).filter(Boolean);
-            finish({
-              requestId: request.requestId,
-              status: 'COMPLETED',
-              verification: 'PROCESS_RUNNING',
-              message: `Retrieved active Windows processes (${procs.length} listed).`,
-              durationSeconds: (Date.now() - startedAt) / 1000,
-              resultData: { processes: procs },
-              timestamp: new Date().toISOString(),
-            });
+        if (!this.activeProcessEnumeration) {
+          const enumController = new AbortController();
+          this.activeProcessEnumController = enumController;
+          this.activeProcessEnumeration = runBoundedProcessEnumeration({
+            timeoutMs: PROCESS_ENUMERATION_DEFAULT_TIMEOUT_MS,
+            maxEntries: PROCESS_ENUMERATION_MAX_ENTRIES,
+            signal: enumController.signal,
+          }).finally(() => {
+            this.activeProcessEnumeration = null;
+            this.activeProcessEnumController = null;
           });
-          child.on('error', () => {
-            finish({
-              requestId: request.requestId,
-              status: 'FAILED',
-              verification: 'VERIFICATION_FAILED',
-              errorReason: 'PROCESS_ENUMERATION_FAILED',
-              message: 'Failed to spawn Windows tasklist.',
-              durationSeconds: (Date.now() - startedAt) / 1000,
-              timestamp: new Date().toISOString(),
+        }
+
+        const sharedPromise = this.activeProcessEnumeration;
+        this.activeProcessEnumRefCount++;
+        let enumResult: ProcessEnumerationResult;
+        try {
+          if (signal) {
+            let onCallerAbort: (() => void) | undefined;
+            enumResult = await Promise.race([
+              sharedPromise,
+              new Promise<ProcessEnumerationResult>((resolve) => {
+                onCallerAbort = () => {
+                  // Only abort the underlying subprocess if no other caller is sharing it
+                  if (this.activeProcessEnumRefCount <= 1) {
+                    this.activeProcessEnumController?.abort();
+                  }
+                  resolve({
+                    ok: false,
+                    processes: [],
+                    processDetails: [],
+                    durationMs: Date.now() - startedAt,
+                    errorReason: 'PROCESS_ENUMERATION_CANCELLED',
+                    message: 'Process enumeration cancelled by caller.',
+                  });
+                };
+                signal.addEventListener('abort', onCallerAbort, { once: true });
+              }),
+            ]).finally(() => {
+              if (onCallerAbort) {
+                signal.removeEventListener('abort', onCallerAbort);
+              }
             });
-          });
-        });
+          } else {
+            enumResult = await sharedPromise;
+          }
+        } finally {
+          this.activeProcessEnumRefCount = Math.max(0, this.activeProcessEnumRefCount - 1);
+        }
+
+        if (!enumResult.ok) {
+          const isCancelled = enumResult.errorReason === 'PROCESS_ENUMERATION_CANCELLED';
+          const isTimeout = enumResult.errorReason === 'PROCESS_ENUMERATION_TIMEOUT';
+          return {
+            requestId: request.requestId,
+            status: isCancelled ? 'CANCELLED' : isTimeout ? 'TIMEOUT' : 'FAILED',
+            verification: 'VERIFICATION_FAILED',
+            errorReason: enumResult.errorReason || 'PROCESS_ENUMERATION_FAILED',
+            message: enumResult.message || 'Failed to query Windows tasklist.',
+            durationSeconds: (Date.now() - startedAt) / 1000,
+            timestamp: new Date().toISOString(),
+          };
+        }
+
+        const filterQuery =
+          request.action === 'FIND_PROCESS'
+            ? String(request.parameters?.processName || request.target?.rawTarget || '')
+                .trim()
+                .toLowerCase()
+            : '';
+        const details = filterQuery
+          ? enumResult.processDetails.filter((p) => p.name.toLowerCase().includes(filterQuery))
+          : enumResult.processDetails;
+        const procs = details.map((p) => p.name);
+
+        return {
+          requestId: request.requestId,
+          status: 'COMPLETED',
+          verification: 'PROCESS_RUNNING',
+          message: `Retrieved active Windows processes (${procs.length} listed).`,
+          durationSeconds: (Date.now() - startedAt) / 1000,
+          resultData: {
+            processes: procs,
+            processDetails: details,
+          },
+          timestamp: new Date().toISOString(),
+        };
       }
 
       case 'TERMINATE_PROCESS': {

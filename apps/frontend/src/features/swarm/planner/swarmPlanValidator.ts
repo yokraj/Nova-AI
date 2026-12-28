@@ -42,10 +42,22 @@ export interface PlanValidationError {
   field?: string;
 }
 
+export interface PlanValidationAgentCapability {
+  agentId: string;
+  tools: string[];
+  isAvailable?: boolean;
+}
+
+export interface PlanValidationOptions {
+  agents?: PlanValidationAgentCapability[];
+  enforceAgentCapabilities?: boolean;
+}
+
 export interface PlanValidationResult {
   valid: boolean;
   errors: PlanValidationError[];
   topologicalOrder: string[];
+  executionWaves: string[][];
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -67,7 +79,8 @@ function hasDangerousOwnKey(obj: Record<string, unknown>): string | null {
  */
 export function validateSwarmPlan(
   plan: unknown,
-  allowedAgentIds?: Iterable<string>
+  allowedAgentIds?: Iterable<string>,
+  options?: PlanValidationOptions
 ): PlanValidationResult {
   const errors: PlanValidationError[] = [];
 
@@ -76,6 +89,7 @@ export function validateSwarmPlan(
       valid: false,
       errors: [{ code: 'INVALID_PLAN_OBJECT', message: 'Plan must be a plain object.' }],
       topologicalOrder: [],
+      executionWaves: [],
     };
   }
 
@@ -91,6 +105,7 @@ export function validateSwarmPlan(
         },
       ],
       topologicalOrder: [],
+      executionWaves: [],
     };
   }
 
@@ -100,6 +115,7 @@ export function validateSwarmPlan(
       valid: false,
       errors: [{ code: 'INVALID_TASKS', field: 'tasks', message: 'Plan must include a non-empty tasks array.' }],
       topologicalOrder: [],
+      executionWaves: [],
     };
   }
 
@@ -114,10 +130,15 @@ export function validateSwarmPlan(
         },
       ],
       topologicalOrder: [],
+      executionWaves: [],
     };
   }
 
   const allowedAgentsSet = allowedAgentIds ? new Set(allowedAgentIds) : null;
+  const agentCapById = options?.agents
+    ? new Map(options.agents.map((a) => [a.agentId, a]))
+    : null;
+  const enforceCapabilities = Boolean(options?.enforceAgentCapabilities && agentCapById);
   const taskIdSet = new Set<string>();
   const taskDeps = new Map<string, string[]>();
 
@@ -191,6 +212,29 @@ export function validateSwarmPlan(
         field: 'assignedAgentId',
         message: `Agent "${agentId}" is not in the allowed agent roster.`,
       });
+    } else if (agentCapById) {
+      const cap = agentCapById.get(agentId);
+      if (cap && cap.isAvailable === false) {
+        errors.push({
+          code: 'AGENT_UNAVAILABLE',
+          taskId,
+          field: 'assignedAgentId',
+          message: `Agent "${agentId}" is currently unavailable.`,
+        });
+      } else if (
+        enforceCapabilities &&
+        cap &&
+        typeof raw.toolName === 'string' &&
+        Object.prototype.hasOwnProperty.call(TOOL_ARG_SCHEMAS, raw.toolName) &&
+        !cap.tools.includes(raw.toolName)
+      ) {
+        errors.push({
+          code: 'MISSING_AGENT_CAPABILITY',
+          taskId,
+          field: 'assignedAgentId',
+          message: `Agent "${agentId}" does not declare tool "${raw.toolName}" in its registered capabilities.`,
+        });
+      }
     }
 
     // Tool & argument schema validation
@@ -324,7 +368,7 @@ export function validateSwarmPlan(
     }
   }
 
-  // Cycle detection & topological order (Kahn's algorithm)
+  // Cycle detection, execution waves & topological order (level-by-level Kahn's algorithm)
   const inDegree = new Map<string, number>();
   const adjacency = new Map<string, string[]>();
   for (const id of taskIdSet) {
@@ -340,19 +384,27 @@ export function validateSwarmPlan(
     }
   }
 
-  const queue: string[] = [];
+  let currentWave: string[] = [];
   for (const [id, deg] of inDegree.entries()) {
-    if (deg === 0) queue.push(id);
+    if (deg === 0) currentWave.push(id);
   }
+  currentWave.sort();
+
+  const executionWaves: string[][] = [];
   const topologicalOrder: string[] = [];
-  while (queue.length > 0) {
-    const curr = queue.shift()!;
-    topologicalOrder.push(curr);
-    for (const next of adjacency.get(curr) ?? []) {
-      const nextDeg = (inDegree.get(next) ?? 0) - 1;
-      inDegree.set(next, nextDeg);
-      if (nextDeg === 0) queue.push(next);
+  while (currentWave.length > 0) {
+    executionWaves.push(currentWave);
+    topologicalOrder.push(...currentWave);
+    const nextWave: string[] = [];
+    for (const curr of currentWave) {
+      for (const next of adjacency.get(curr) ?? []) {
+        const nextDeg = (inDegree.get(next) ?? 0) - 1;
+        inDegree.set(next, nextDeg);
+        if (nextDeg === 0) nextWave.push(next);
+      }
     }
+    nextWave.sort();
+    currentWave = nextWave;
   }
 
   if (topologicalOrder.length !== taskIdSet.size) {
@@ -367,5 +419,6 @@ export function validateSwarmPlan(
     valid: errors.length === 0,
     errors,
     topologicalOrder: errors.length === 0 ? topologicalOrder : [],
+    executionWaves: errors.length === 0 ? executionWaves : [],
   };
 }

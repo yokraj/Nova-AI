@@ -28,6 +28,27 @@ export interface SwarmResult {
     taskId?: string;
     agentId?: string;
   }>;
+  handoffs?: Array<{
+    sourceTaskId: string;
+    targetTaskId: string;
+    fromAgentId: string;
+    toAgentId: string;
+    verified: boolean;
+  }>;
+  trace?: Array<{
+    sequence: number;
+    eventId: string;
+    runId: string;
+    taskId?: string;
+    agentId?: string;
+    eventType: string;
+    timestamp: string;
+    status: string;
+    message: string;
+    metadata?: Record<string, unknown>;
+  }>;
+  executionWaves?: string[][];
+  durationSeconds?: number;
 }
 
 export interface SwarmRuntimeModule {
@@ -45,6 +66,18 @@ export interface SwarmRuntimeModule {
       approvalTimeoutMs?: number;
       maxTaskRetries?: number;
       memoryBridge?: unknown;
+      onTraceEvent?: (event: {
+        sequence: number;
+        eventId: string;
+        runId: string;
+        taskId?: string;
+        agentId?: string;
+        eventType: string;
+        timestamp: string;
+        status: string;
+        message: string;
+        metadata?: Record<string, unknown>;
+      }) => void;
     }
   ) => {
     executeSwarmGoal(goal: string): Promise<SwarmResult>;

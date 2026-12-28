@@ -85,6 +85,20 @@ export interface SwarmMessage {
   payload?: any;
 }
 
+export interface SwarmHandoffRecord {
+  handoffId: string;
+  sourceTaskId: string;
+  targetTaskId: string;
+  fromAgentId: string;
+  fromAgentName: string;
+  toAgentId: string;
+  toAgentName: string;
+  outputSummary: string;
+  verified: boolean;
+  truncated: boolean;
+  timestamp: string;
+}
+
 export interface SwarmConflict {
   conflictId: string;
   taskId: string;
@@ -132,6 +146,9 @@ export interface SwarmResult {
   recommendations: string[];
   eventHistory: SwarmEvent[];
   messages: SwarmMessage[];
+  handoffs?: SwarmHandoffRecord[];
+  trace?: import('../observability/swarmTrace').SwarmTraceEvent[];
+  executionWaves?: string[][];
   durationSeconds: number;
 }
 

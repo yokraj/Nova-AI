@@ -115,6 +115,11 @@ export class SwarmApprovalBroker {
     }
     const argsHash = computeCanonicalArgsHash(params.toolName, params.toolArguments);
     const key = `${params.runId}:${params.taskId}`;
+    const existing = this.pending.get(key);
+    if (existing && !existing.consumed) {
+      // Fail closed: prevent duplicate approval requests and timer leaks for the same run/task
+      return Promise.resolve(false);
+    }
     const request: SwarmApprovalRequestPayload = {
       ...params,
       argsHash,

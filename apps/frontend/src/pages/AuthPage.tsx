@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { CheckCircle2, Eye, EyeOff, Loader2, LogOut, ShieldCheck } from 'lucide-react';
 import redPandaImg from '@/assets/red-panda-core.jpg';
 
@@ -20,6 +21,7 @@ const ERROR_MESSAGES: Record<string, string> = {
 };
 
 export const AuthPage: React.FC = () => {
+  const navigate = useNavigate();
   const [tab, setTab] = useState<AuthTab>('signin');
   const [status, setStatus] = useState<AuthStatus>({ authenticated: false });
   const [loading, setLoading] = useState(false);
@@ -73,6 +75,8 @@ export const AuthPage: React.FC = () => {
       if (res.ok) {
         setStatus(res.status);
         setNotice('Signed in securely. Tokens are held in Electron main-process memory only.');
+        window.dispatchEvent(new CustomEvent('nova:auth-changed'));
+        navigate('/', { replace: true });
       } else {
         setError(formatError(res.error));
       }
@@ -123,13 +127,15 @@ export const AuthPage: React.FC = () => {
       const res = await window.novaDesktop.logout();
       setStatus(res.status);
       setNotice('Signed out. In-memory session credentials cleared.');
+      window.dispatchEvent(new CustomEvent('nova:auth-changed'));
+      navigate('/auth', { replace: true });
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] w-full flex items-center justify-center p-6 bg-[radial-gradient(ellipse_at_top,_rgba(59,130,246,0.14),_rgba(10,12,20,0.96)_55%)]">
+    <div className="min-h-screen w-full flex items-center justify-center p-6 bg-[#07090f] bg-[radial-gradient(ellipse_at_top,_rgba(59,130,246,0.16),_rgba(7,9,15,0.98)_60%)]">
       <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-2 rounded-3xl border border-white/[0.08] bg-[#0b0e17]/80 backdrop-blur-xl shadow-2xl overflow-hidden">
         {/* Left: Nova AI Identity & Red Panda Mascot */}
         <div className="relative flex flex-col items-center justify-center p-10 bg-gradient-to-br from-[#0f172a]/90 via-[#0b0e17] to-[#1e1b4b]/60 border-b lg:border-b-0 lg:border-r border-white/[0.06]">
@@ -145,7 +151,7 @@ export const AuthPage: React.FC = () => {
             Nova AI
           </h1>
           <p className="mt-2 text-sm text-slate-400 text-center max-w-xs leading-relaxed">
-            Your local-first Windows desktop partner. Sign in optionally to enable authenticated memory retrieval.
+            Your local-first Windows desktop partner. Sign in or create an account to unlock your workspace.
           </p>
           <div className="mt-6 inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/[0.04] border border-white/[0.08] text-[11px] text-slate-300">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -171,6 +177,14 @@ export const AuthPage: React.FC = () => {
                   {notice}
                 </div>
               )}
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => navigate('/', { replace: true })}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 text-sm font-medium text-white transition cursor-pointer disabled:opacity-50"
+              >
+                <span>Open Dashboard</span>
+              </button>
               <button
                 type="button"
                 disabled={loading}
@@ -219,7 +233,7 @@ export const AuthPage: React.FC = () => {
 
               {!bridgeAvailable && (
                 <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-400/30 text-xs text-amber-200">
-                  Optional desktop authentication requires the Nova Electron app. Ordinary local features remain available.
+                  Desktop authentication requires the Nova Electron app to securely connect to the local backend.
                 </div>
               )}
 

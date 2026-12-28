@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Cpu,
   Layers,
+  LogOut,
   MessageSquare,
   Monitor,
   Plus,
@@ -96,6 +97,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
     window.dispatchEvent(new CustomEvent('nova:select-conversation', { detail: { id: convId } }));
     navigate('/');
     if (isMobile) onCloseMobile?.();
+  };
+
+  const handleSignOut = async () => {
+    try {
+      if (window.novaDesktop?.logout) {
+        await window.novaDesktop.logout();
+      }
+    } finally {
+      useAuthStore.getState().logout();
+      window.dispatchEvent(new CustomEvent('nova:auth-changed'));
+      navigate('/auth', { replace: true });
+    }
   };
 
   const renderLinks = (isCollapsed: boolean, isMobile = false) => (
@@ -214,7 +227,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         {/* Profile & Settings Footer */}
-        <div className="p-3 border-t border-white/[0.06]">
+        <div className="p-3 border-t border-white/[0.06] space-y-1.5">
           <NavLink
             to="/settings"
             className={cn(
@@ -234,6 +247,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
             )}
           </NavLink>
+          {Boolean(window.novaDesktop?.logout) && (
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              title="Sign Out"
+              aria-label="Sign Out"
+              className={cn(
+                'w-full flex items-center rounded-xl p-2 text-xs text-slate-400 hover:text-rose-200 hover:bg-rose-500/10 transition-colors cursor-pointer',
+                collapsed ? 'justify-center' : 'space-x-2.5 px-2.5'
+              )}
+            >
+              <LogOut className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>Sign Out</span>}
+            </button>
+          )}
         </div>
       </aside>
 
