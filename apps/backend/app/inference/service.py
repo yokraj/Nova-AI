@@ -11,6 +11,12 @@ import time
 import structlog
 
 from app.inference.repository import InferenceRepository
+from app.inference.chat_memory_rag import (
+    format_untrusted_rag_context,
+    handle_explicit_memory_command,
+    retrieve_chat_memory_context,
+)
+from app.memory.service import MemoryService
 from app.inference.model_registry import ModelRegistry
 from app.inference.provider_manager import ProviderManager
 from app.inference.provider_router import ProviderRouter
@@ -51,11 +57,16 @@ _SHARED_AGENT_ENGINE: Optional[AgentExecutionEngine] = None
 class InferenceService:
     """Business service handling non-streaming chat inference execution."""
 
-    def __init__(self, repository: InferenceRepository) -> None:
+    def __init__(
+        self,
+        repository: InferenceRepository,
+        memory_service: Optional[MemoryService] = None,
+    ) -> None:
         global _SHARED_MODEL_ROUTER, _SHARED_PROVIDER_ROUTER, _SHARED_GPU_SCHEDULER
         global _SHARED_STATS_TRACKER, _SHARED_CALCULATOR, _SHARED_RESPONSE_VALIDATOR
         global _SHARED_DOCUMENT_RESOLVER, _SHARED_AGENT_ENGINE
         self.repository = repository
+        self.memory_service = memory_service
         if _SHARED_MODEL_ROUTER is None:
             _SHARED_MODEL_ROUTER = ModelRouter()
         if _SHARED_PROVIDER_ROUTER is None:
@@ -183,14 +194,74 @@ class InferenceService:
                     verification={"valid": True, "method": "deterministic_ast_evaluation"},
                 )
 
+        # 2.1 Explicit User-Controlled Memory Commands (V1.5.3 Phase 4)
+        explicit_mem = await handle_explicit_memory_command(
+            prompt=request.prompt,
+            user_id=user_id,
+            memory_service=self.memory_service,
+        )
+        if explicit_mem is not None:
+            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+            content = explicit_mem["content"]
+            p_tokens = int(len(request.prompt.split()) * 1.3)
+            c_tokens = int(len(content.split()) * 1.3)
+            log_record = await self.repository.save_request_log(
+                prompt=request.prompt,
+                model_name="memory_control",
+                provider="local_engine",
+                task_category="Memory",
+                prompt_tokens=p_tokens,
+                completion_tokens=c_tokens,
+                latency_ms=latency_ms,
+            )
+            self.stats_tracker.record_inference(
+                prompt_tokens=p_tokens,
+                completion_tokens=c_tokens,
+                ttft_ms=1.0,
+            )
+            return ChatInferenceResponse(
+                request_id=str(log_record.id),
+                content=content,
+                model="memory_control",
+                provider="local_engine",
+                task_category="Memory",
+                prompt_tokens=p_tokens,
+                completion_tokens=c_tokens,
+                total_tokens=p_tokens + c_tokens,
+                latency_ms=latency_ms,
+                created_at=cast(Any, log_record.created_at),
+                is_deterministic=True,
+                verification=explicit_mem["verification"],
+            )
+
+        # 2.2 Bounded User-Scoped Semantic Memory Retrieval & Untrusted RAG Framing (V1.5.3 Phase 1-2)
+        memory_ctx = await retrieve_chat_memory_context(
+            prompt=request.prompt,
+            user_id=user_id,
+            memory_service=self.memory_service,
+        )
+        rag_prompt, rag_system_prompt, rag_sources = format_untrusted_rag_context(
+            prompt=request.prompt,
+            memories=memory_ctx["memories"],
+            system_prompt=request.system_prompt,
+        )
+        memory_rag_meta = {
+            "mode": memory_ctx["mode"],
+            "fallback_used": memory_ctx["fallback_used"],
+            "retrieved_count": len(memory_ctx["memories"]),
+            "sources": rag_sources,
+        }
+        if memory_ctx.get("reason"):
+            memory_rag_meta["reason"] = memory_ctx["reason"]
+
         # 3. Dynamic Local LLM Tool Calling Engine (F2.0.3)
         if request.tools_enabled:
             gpu_res = self.gpu_scheduler.allocate_gpu(vram_required_mb=4096)
             try:
                 dynamic_res = await self.agent_engine.execute_dynamic_tool_loop(
-                    prompt=request.prompt,
+                    prompt=rag_prompt,
                     messages=request.messages,
-                    system_prompt=request.system_prompt,
+                    system_prompt=rag_system_prompt,
                     model=model_name,
                     provider=provider_name,
                     max_rounds=5,
@@ -214,6 +285,7 @@ class InferenceService:
             verification["all_tools_verified"] = dynamic_res.verified
             verification["summary"] = dynamic_res.verification_summary
             verification["execution_status"] = dynamic_res.status
+            verification["memory_rag"] = memory_rag_meta
 
             log_record = await self.repository.save_request_log(
                 prompt=request.prompt,
@@ -252,8 +324,8 @@ class InferenceService:
             )
 
         # 2.5 Document Intelligence & Workspace File Grounding
-        effective_prompt = request.prompt
-        effective_system_prompt = request.system_prompt
+        effective_prompt = rag_prompt
+        effective_system_prompt = rag_system_prompt
         doc_grounding = await self.document_resolver.resolve_document_grounding(request.prompt)
 
         if doc_grounding:
@@ -343,6 +415,7 @@ class InferenceService:
         verification = self.response_validator.validate_response(
             request.prompt, content, task_category=task_category
         )
+        verification["memory_rag"] = memory_rag_meta
 
         # 7. Persist Log
         log_record = await self.repository.save_request_log(

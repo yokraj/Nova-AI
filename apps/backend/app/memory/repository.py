@@ -110,30 +110,46 @@ class MemoryRepository:
             logger.error("memory_entry_create_failed", error=str(exc))
             raise MemoryStorageError(f"Failed to create memory entry: {exc}") from exc
 
-    async def get_entry_by_id(self, memory_id: str) -> Optional[MemoryEntryModel]:
-        """Fetches memory entry by primary key ID with tags loaded."""
+    async def get_entry_by_id(
+        self, memory_id: str, user_id: Optional[str] = None
+    ) -> Optional[MemoryEntryModel]:
+        """Fetches memory entry by primary key ID (optionally scoped to owner user_id at query level)."""
         if self.session is not None:
             try:
+                filters = [MemoryEntryModel.id == memory_id]
+                if user_id is not None:
+                    filters.append(MemoryEntryModel.user_id == user_id)
                 stmt = (
                     select(MemoryEntryModel)
                     .options(selectinload(MemoryEntryModel.tags))
-                    .where(MemoryEntryModel.id == memory_id)
+                    .where(and_(*filters))
                 )
                 res = await self.session.execute(stmt)
                 item = res.scalar_one_or_none()
                 if item:
                     return item
+                if user_id is not None:
+                    return None
             except Exception:
                 pass
-        
-        return self._in_memory_entries.get(memory_id)
 
-    async def update_entry(self, memory_id: str, **kwargs: Any) -> MemoryEntryModel:
-        """Updates fields of an existing memory entry."""
-        entry = await self.get_entry_by_id(memory_id)
+        entry = self._in_memory_entries.get(memory_id)
+        if not entry:
+            return None
+        if user_id is not None and entry.user_id != user_id:
+            return None
+        return entry
+
+    async def update_entry(
+        self, memory_id: str, user_id: Optional[str] = None, **kwargs: Any
+    ) -> MemoryEntryModel:
+        """Updates fields of an existing memory entry (enforcing owner user_id before mutation)."""
+        entry = await self.get_entry_by_id(memory_id, user_id=user_id)
         if not entry:
             raise MemoryNotFoundError(f"Memory entry '{memory_id}' not found.")
 
+        # Never allow mutating ownership via update kwargs
+        kwargs.pop("user_id", None)
         tags = kwargs.pop("tags", None)
         for key, val in kwargs.items():
             if val is not None and hasattr(entry, key):
@@ -154,9 +170,9 @@ class MemoryRepository:
         logger.info("memory_entry_updated", memory_id=memory_id)
         return entry
 
-    async def delete_entry(self, memory_id: str) -> bool:
-        """Deletes memory entry by ID."""
-        entry = await self.get_entry_by_id(memory_id)
+    async def delete_entry(self, memory_id: str, user_id: Optional[str] = None) -> bool:
+        """Deletes memory entry by ID (enforcing owner user_id before deletion)."""
+        entry = await self.get_entry_by_id(memory_id, user_id=user_id)
         if not entry:
             return False
 
@@ -281,19 +297,29 @@ class MemoryRepository:
         return results[:limit]
 
     # --- Statistics Aggregations ---
-    async def get_statistics_counts(self) -> Dict[str, Any]:
-        """Aggregates platform count statistics."""
-        entries = list(self._in_memory_entries.values())
+    async def get_statistics_counts(self, user_id: Optional[str] = None) -> Dict[str, Any]:
+        """Aggregates platform count statistics (optionally scoped to owner user_id)."""
+        entries = [
+            e for e in self._in_memory_entries.values()
+            if user_id is None or e.user_id == user_id
+        ]
         entries_count = len(entries)
         workspaces_count = len(set(e.workspace for e in entries if e.workspace))
         projects_count = len(set(e.project for e in entries if e.project))
 
         if self.session is not None:
             try:
-                db_entries = await self.session.scalar(select(func.count(MemoryEntryModel.id))) or 0
-                if db_entries > 0:
-                    db_ws = await self.session.scalar(select(func.count(func.distinct(MemoryEntryModel.workspace)))) or 0
-                    db_pj = await self.session.scalar(select(func.count(func.distinct(MemoryEntryModel.project)))) or 0
+                base_filter = [MemoryEntryModel.user_id == user_id] if user_id is not None else []
+                db_entries = await self.session.scalar(
+                    select(func.count(MemoryEntryModel.id)).where(*base_filter)
+                ) or 0
+                if db_entries > 0 or user_id is not None:
+                    db_ws = await self.session.scalar(
+                        select(func.count(func.distinct(MemoryEntryModel.workspace))).where(*base_filter)
+                    ) or 0
+                    db_pj = await self.session.scalar(
+                        select(func.count(func.distinct(MemoryEntryModel.project))).where(*base_filter)
+                    ) or 0
                     return {
                         "memory_count": db_entries,
                         "workspace_count": db_ws,

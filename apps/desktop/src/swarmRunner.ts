@@ -197,7 +197,10 @@ export class SwarmApprovalBroker {
     return { ok: true };
   }
 
-  finishRun(status: 'COMPLETED' | 'FAILED' | 'CANCELLED'): void {
+  finishRun(status: 'COMPLETED' | 'FAILED' | 'CANCELLED', expectedRunId?: string): void {
+    if (expectedRunId && this.activeRunId && expectedRunId !== this.activeRunId) {
+      return;
+    }
     this.status = status;
     for (const [key, rec] of this.pending.entries()) {
       clearTimeout(rec.timer);

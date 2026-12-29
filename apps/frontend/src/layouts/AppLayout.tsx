@@ -16,31 +16,31 @@ export const AppLayout: React.FC = () => {
 
   useCompanionEventSync();
   useCompanionShortcutSync();
-  const isHome = location.pathname === '/' || location.pathname === '';
+  const isHome = location.pathname === '/' || location.pathname === '' || location.pathname === '/chat';
 
   return (
-    <div className="h-screen w-full flex flex-col bg-[#0b0c10] text-slate-100 overflow-hidden font-sans nova-ambient-bg">
-      {/* Minimal Top Bar */}
-      <TopNavigation
-        rightPanelOpen={rightPanelOpen}
-        onToggleRightPanel={() => setRightPanelOpen((prev) => !prev)}
-        onToggleMobileMenu={() => setMobileMenuOpen(true)}
+    <div className="h-screen w-full flex bg-[#212121] text-[#ececec] overflow-hidden font-sans">
+      <Sidebar
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      {/* Main Shell Body */}
-      <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden relative">
-        <Sidebar
-          collapsed={sidebarCollapsed}
-          onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
-          mobileOpen={mobileMenuOpen}
-          onCloseMobile={() => setMobileMenuOpen(false)}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-[#212121]">
+        <TopNavigation
+          sidebarCollapsed={sidebarCollapsed}
+          onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+          rightPanelOpen={rightPanelOpen}
+          onToggleRightPanel={() => setRightPanelOpen((prev) => !prev)}
+          onToggleMobileMenu={() => setMobileMenuOpen(true)}
         />
 
-        <MainWorkspace />
-
-        <RightPanel isOpen={rightPanelOpen} onClose={() => setRightPanelOpen(false)} />
-
-        {!isHome && <FloatingRedPandaCompanion />}
+        <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden relative">
+          <MainWorkspace />
+          <RightPanel isOpen={rightPanelOpen} onClose={() => setRightPanelOpen(false)} />
+          {!isHome && <FloatingRedPandaCompanion />}
+        </div>
       </div>
     </div>
   );

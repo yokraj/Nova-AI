@@ -46,7 +46,17 @@ export class SwarmTaskDecomposer {
       });
     }
 
-    if (lowerGoal.includes('create') || lowerGoal.includes('folder') || lowerGoal.includes('project') || lowerGoal.includes('deploy') || lowerGoal.includes('readme')) {
+    const forbidsFileCreation =
+      /\b(do\s+not|don't|without|never|avoid)\s+(create|creating|write|writing)\b/i.test(lowerGoal);
+    const wantsWorkspace =
+      !forbidsFileCreation &&
+      (lowerGoal.includes('create') ||
+        lowerGoal.includes('folder') ||
+        lowerGoal.includes('project') ||
+        lowerGoal.includes('deploy') ||
+        lowerGoal.includes('readme'));
+
+    if (wantsWorkspace) {
       // Task 2: Provision Root Directory (Depends on T1)
       const t2Id = `task-2-${Date.now()}`;
       tasks.push({

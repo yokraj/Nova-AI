@@ -30,7 +30,8 @@ class ProviderRouter:
         self.provider_manager = provider_manager or ProviderManager(config=self.config)
         self._availability_cache: tuple[float, bool] = (0.0, False)
         self._availability_ttl_sec: float = 15.0
-        logger.info("provider_router_initialized")
+        self._last_availability_error: Optional[str] = None
+        logger.info("provider_router_initialized", ollama_base_url=self.config.ollama_base_url)
 
     async def is_ollama_available(self, force_refresh: bool = False) -> bool:
         """Verifies if local Ollama daemon is reachable and responding (briefly cached)."""
@@ -40,14 +41,41 @@ class ProviderRouter:
             return True
         try:
             url = f"{self.config.ollama_base_url.rstrip('/')}/api/tags"
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with httpx.AsyncClient(timeout=5.0) as client:
                 res = await client.get(url)
                 ok = res.status_code == 200
                 self._availability_cache = (now, ok)
+                self._last_availability_error = None if ok else f"HTTP {res.status_code}"
                 return ok
-        except Exception:
+        except Exception as exc:
             self._availability_cache = (now, False)
+            self._last_availability_error = f"{type(exc).__name__}: {exc}"
+            logger.warning("ollama_availability_check_failed", url=self.config.ollama_base_url, error=self._last_availability_error)
             return False
+
+    @staticmethod
+    def _classify_ollama_error(exc: Exception, model: str, base_url: str) -> RuntimeError:
+        if isinstance(exc, httpx.ConnectError):
+            return RuntimeError(f"OLLAMA_UNAVAILABLE: Could not connect to Ollama at {base_url} ({exc}).")
+        if isinstance(exc, httpx.TimeoutException):
+            return RuntimeError(
+                f"OLLAMA_TIMEOUT: Timed out waiting for Ollama model '{model}' at {base_url} (model may still be loading)."
+            )
+        if isinstance(exc, httpx.HTTPStatusError):
+            code = exc.response.status_code if exc.response is not None else 0
+            body = ""
+            try:
+                body = (exc.response.text or "")[:200]
+            except Exception:
+                body = ""
+            if code == 404 or "not found" in body.lower():
+                return RuntimeError(
+                    f"OLLAMA_MODEL_NOT_INSTALLED: Model '{model}' is not installed in Ollama at {base_url}."
+                )
+            return RuntimeError(f"OLLAMA_HTTP_{code}: Ollama returned HTTP {code} for model '{model}'.")
+        if isinstance(exc, (json.JSONDecodeError, ValueError)):
+            return RuntimeError(f"OLLAMA_INVALID_RESPONSE: Invalid JSON response from Ollama for model '{model}'.")
+        return RuntimeError(f"OLLAMA_ERROR: {type(exc).__name__}: {exc}")
 
     async def dispatch_request(
         self,
@@ -79,9 +107,10 @@ class ProviderRouter:
             # Check availability before long dispatch
             is_online = await self.is_ollama_available()
             if not is_online:
+                reason = self._last_availability_error or "unreachable"
                 raise RuntimeError(
-                    f"Local AI inference engine (Ollama on {self.config.ollama_base_url}) is offline or unreachable. "
-                    f"Please ensure Ollama is running and model '{target_model}' is pulled."
+                    f"OLLAMA_UNAVAILABLE: Local AI inference engine (Ollama on {self.config.ollama_base_url}) "
+                    f"is offline or unreachable ({reason}). Ensure Ollama is running and '{target_model}' is installed."
                 )
 
             options: Dict[str, Any] = {}
@@ -162,8 +191,9 @@ class ProviderRouter:
                         "completion_tokens": completion_tokens,
                     }
                 except Exception as exc:
-                    logger.error("ollama_tool_dispatch_failed", error=str(exc))
-                    raise
+                    classified = self._classify_ollama_error(exc, target_model, self.config.ollama_base_url)
+                    logger.error("ollama_tool_dispatch_failed", model=target_model, error=str(classified))
+                    raise classified from exc
 
             # Decide whether to use /api/chat (for multi-turn) or /api/generate
             if messages and len(messages) > 0:

@@ -1,22 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
-  Bell,
   Bot,
   Brain,
-  CalendarClock,
-  ChevronLeft,
-  ChevronRight,
   Cpu,
   Layers,
   LogOut,
   MessageSquare,
   Monitor,
-  Plus,
+  Network,
+  PanelLeftClose,
+  Search,
   Settings,
-  Sparkles,
-  Wrench,
+  SquarePen,
   X,
 } from 'lucide-react';
 import redPandaImg from '@/assets/red-panda-core.jpg';
@@ -44,15 +41,13 @@ interface RecentConversation {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { to: '/', label: 'Home / Chat', icon: MessageSquare, exact: true },
-  { to: '/computer-control', label: 'Computer Use', icon: Monitor },
+  { to: '/chat', label: 'Chat', icon: MessageSquare, exact: true },
   { to: '/agents', label: 'Agents', icon: Bot },
+  { to: '/swarm', label: 'Swarm', icon: Network },
   { to: '/workflows', label: 'Workflows', icon: Layers },
-  { to: '/schedules', label: 'Schedules', icon: CalendarClock },
-  { to: '/notifications', label: 'Notifications', icon: Bell },
+  { to: '/computer-control', label: 'Computer Use', icon: Monitor },
   { to: '/memory', label: 'Memory', icon: Brain },
   { to: '/devices', label: 'Devices', icon: Cpu },
-  { to: '/capabilities', label: 'Capabilities', icon: Wrench },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 
@@ -65,6 +60,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const navigate = useNavigate();
   const { user } = useAuthStore();
   const [recentConversations, setRecentConversations] = useState<RecentConversation[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
     let mounted = true;
@@ -73,11 +69,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         const list = await conversationApiService.listConversations();
         if (mounted && Array.isArray(list)) {
           setRecentConversations(
-            list.slice(0, 6).map((c) => ({ id: c.id, title: c.title || 'Untitled Conversation' }))
+            list.slice(0, 20).map((c) => ({ id: c.id, title: c.title || 'New chat' }))
           );
         }
       } catch {
-        // Backend offline or unauthenticated; keep empty rather than injecting mock data
         if (mounted) setRecentConversations([]);
       }
     }
@@ -87,15 +82,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
   }, []);
 
+  const filteredConversations = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return recentConversations;
+    return recentConversations.filter((c) => c.title.toLowerCase().includes(q));
+  }, [recentConversations, searchQuery]);
+
   const handleNewConversation = (isMobile = false) => {
     window.dispatchEvent(new CustomEvent('nova:new-conversation'));
-    navigate('/');
+    navigate('/chat');
     if (isMobile) onCloseMobile?.();
   };
 
   const handleSelectConversation = (convId: string, isMobile = false) => {
     window.dispatchEvent(new CustomEvent('nova:select-conversation', { detail: { id: convId } }));
-    navigate('/');
+    navigate('/chat');
     if (isMobile) onCloseMobile?.();
   };
 
@@ -112,7 +113,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const renderLinks = (isCollapsed: boolean, isMobile = false) => (
-    <nav aria-label="Primary Navigation" className="space-y-1">
+    <nav aria-label="Primary Navigation" className="space-y-0.5">
       {NAV_ITEMS.map((item) => {
         const Icon = item.icon;
         return (
@@ -124,11 +125,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             title={isCollapsed ? item.label : undefined}
             className={({ isActive }) =>
               cn(
-                'flex items-center rounded-xl transition-all duration-150 cursor-pointer text-sm',
-                isCollapsed ? 'justify-center p-2.5' : 'px-3 py-2 space-x-3',
+                'flex items-center rounded-lg transition-colors cursor-pointer text-[13px]',
+                isCollapsed ? 'justify-center p-2' : 'px-2.5 py-2 space-x-2.5',
                 isActive
-                  ? 'bg-orange-500/15 text-orange-300 border border-orange-500/30 font-medium'
-                  : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04] border border-transparent'
+                  ? 'bg-white/[0.08] text-white font-medium'
+                  : 'text-neutral-400 hover:text-neutral-100 hover:bg-white/[0.05]'
               )
             }
           >
@@ -142,124 +143,136 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <>
-      {/* Desktop Collapsible Sidebar */}
+      {/* Desktop Collapsible ChatGPT-Style Sidebar */}
       <aside
         className={cn(
-          'hidden md:flex flex-col border-r border-white/[0.08] bg-[#0e1017]/95 backdrop-blur-xl transition-all duration-200 shrink-0 h-full select-none',
-          collapsed ? 'w-16' : 'w-64'
+          'hidden md:flex flex-col bg-[#171717] border-r border-white/[0.06] transition-all duration-200 shrink-0 h-full select-none',
+          collapsed ? 'w-14' : 'w-[260px]'
         )}
       >
-        {/* Top Brand + Collapse */}
+        {/* Top Row: Brand + Collapse */}
         <div
           className={cn(
-            'p-3 border-b border-white/[0.06] flex items-center',
+            'h-12 px-2.5 flex items-center shrink-0',
             collapsed ? 'justify-center' : 'justify-between'
           )}
         >
           {!collapsed && (
-            <NavLink to="/" className="flex items-center space-x-2.5 min-w-0">
+            <NavLink to="/chat" className="flex items-center space-x-2 min-w-0 px-1">
               <img
                 src={redPandaImg}
-                alt="Nova Red Panda"
-                className="w-8 h-8 rounded-xl object-cover border border-orange-400/40 shrink-0"
+                alt="Nova AI"
+                className="w-6 h-6 rounded-full object-cover border border-orange-400/40 shrink-0"
               />
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-slate-100 tracking-tight truncate">
-                  Nova AI
-                </div>
-                <div className="text-[11px] text-orange-400/80 truncate">Personal Companion</div>
-              </div>
+              <span className="text-sm font-semibold text-neutral-100 tracking-tight truncate">
+                Nova AI
+              </span>
             </NavLink>
           )}
           <button
             type="button"
             onClick={onToggleCollapse}
             aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] cursor-pointer"
+            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-100 hover:bg-white/[0.06] cursor-pointer"
           >
-            {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+            <PanelLeftClose className={cn('w-4 h-4 transition-transform', collapsed && 'rotate-180')} />
           </button>
         </div>
 
-        {/* New Conversation Button */}
-        <div className="p-3">
+        {/* New Chat + Search */}
+        <div className="px-2.5 pb-2 space-y-1.5">
           <button
             type="button"
             onClick={() => handleNewConversation(false)}
+            title="New chat"
             className={cn(
-              'w-full flex items-center justify-center rounded-xl bg-orange-500 hover:bg-orange-400 text-slate-950 font-semibold text-xs transition-colors cursor-pointer shadow-sm',
-              collapsed ? 'p-2.5' : 'px-3 py-2.5 space-x-2'
+              'w-full flex items-center rounded-lg text-[13px] font-medium text-neutral-100 hover:bg-white/[0.07] transition-colors cursor-pointer',
+              collapsed ? 'justify-center p-2' : 'px-2.5 py-2 space-x-2.5'
             )}
-            title="New Conversation"
           >
-            <Plus className="w-4 h-4 shrink-0" />
-            {!collapsed && <span>New Conversation</span>}
+            <SquarePen className="w-4 h-4 text-orange-400 shrink-0" />
+            {!collapsed && <span>New chat</span>}
           </button>
+
+          {!collapsed && (
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-neutral-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search chats..."
+                className="w-full bg-white/[0.04] hover:bg-white/[0.06] focus:bg-white/[0.07] rounded-lg py-1.5 pl-8 pr-2.5 text-xs text-neutral-200 placeholder-neutral-500 focus:outline-none transition-colors"
+              />
+            </div>
+          )}
         </div>
 
-        {/* Scrollable Navigation + Recent Conversations */}
-        <div className="flex-1 overflow-y-auto px-2.5 pb-4 space-y-5 no-scrollbar">
+        {/* Scrollable Nav + Recent History */}
+        <div className="flex-1 overflow-y-auto px-2.5 py-2 space-y-4 no-scrollbar">
           {renderLinks(collapsed, false)}
 
           {!collapsed && (
-            <div className="pt-3 border-t border-white/[0.06] space-y-2">
-              <div className="px-2 text-[11px] font-medium text-slate-500 uppercase tracking-wider">
-                Recent Conversations
+            <div className="pt-3 border-t border-white/[0.06] space-y-1">
+              <div className="px-2.5 pb-1 text-[11px] font-medium text-neutral-500">
+                Recent
               </div>
-              {recentConversations.length === 0 ? (
-                <div className="px-2 text-xs text-slate-500">No recent conversations yet.</div>
-              ) : (
-                <div className="space-y-1">
-                  {recentConversations.map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => handleSelectConversation(c.id, false)}
-                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-slate-100 hover:bg-white/[0.04] truncate cursor-pointer"
-                    >
-                      {c.title}
-                    </button>
-                  ))}
+              {filteredConversations.length === 0 ? (
+                <div className="px-2.5 text-xs text-neutral-500">
+                  {searchQuery ? 'No matching chats' : 'No saved chats yet'}
                 </div>
+              ) : (
+                filteredConversations.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => handleSelectConversation(c.id, false)}
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg text-[13px] text-neutral-300 hover:text-white hover:bg-white/[0.06] truncate cursor-pointer transition-colors"
+                  >
+                    {c.title}
+                  </button>
+                ))
               )}
             </div>
           )}
         </div>
 
-        {/* Profile & Settings Footer */}
-        <div className="p-3 border-t border-white/[0.06] space-y-1.5">
+        {/* User Profile Footer */}
+        <div className="p-2.5 border-t border-white/[0.06] space-y-0.5 shrink-0">
           <NavLink
             to="/settings"
             className={cn(
-              'flex items-center rounded-xl p-1.5 hover:bg-white/[0.04] transition-colors',
+              'flex items-center rounded-lg p-1.5 hover:bg-white/[0.06] transition-colors',
               collapsed ? 'justify-center' : 'space-x-2.5'
             )}
           >
-            <div className="w-8 h-8 rounded-full bg-white/[0.06] border border-white/10 flex items-center justify-center text-xs font-semibold text-orange-300 shrink-0">
+            <div className="w-7 h-7 rounded-full bg-orange-500/20 border border-orange-400/30 flex items-center justify-center text-xs font-semibold text-orange-300 shrink-0">
               {(user?.name || 'N').slice(0, 1).toUpperCase()}
             </div>
             {!collapsed && (
               <div className="min-w-0 flex-1">
-                <div className="text-xs font-medium text-slate-200 truncate">
+                <div className="text-[13px] font-medium text-neutral-200 truncate">
                   {user?.name || 'Local User'}
                 </div>
-                <div className="text-[11px] text-slate-500 truncate">Preferences &amp; Security</div>
+                <div className="text-[11px] text-neutral-500 truncate">Local workspace</div>
               </div>
             )}
           </NavLink>
+
           {Boolean(window.novaDesktop?.logout) && (
             <button
               type="button"
               onClick={() => void handleSignOut()}
-              title="Sign Out"
-              aria-label="Sign Out"
+              title="Sign out"
+              aria-label="Sign out"
               className={cn(
-                'w-full flex items-center rounded-xl p-2 text-xs text-slate-400 hover:text-rose-200 hover:bg-rose-500/10 transition-colors cursor-pointer',
+                'w-full flex items-center rounded-lg p-2 text-[13px] text-neutral-400 hover:text-rose-200 hover:bg-rose-500/10 transition-colors cursor-pointer',
                 collapsed ? 'justify-center' : 'space-x-2.5 px-2.5'
               )}
             >
               <LogOut className="w-4 h-4 shrink-0" />
-              {!collapsed && <span>Sign Out</span>}
+              {!collapsed && <span>Sign out</span>}
             </button>
           )}
         </div>
@@ -274,32 +287,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={onCloseMobile}
-              className="fixed inset-0 bg-black/75 backdrop-blur-sm"
+              className="fixed inset-0 bg-black/70 backdrop-blur-sm"
             />
             <motion.div
               initial={{ x: -280 }}
               animate={{ x: 0 }}
               exit={{ x: -280 }}
-              transition={{ type: 'spring', damping: 26, stiffness: 240 }}
-              className="relative w-72 max-w-[85vw] h-full bg-[#0e1017] border-r border-white/[0.08] flex flex-col z-10 p-4 overflow-y-auto"
+              transition={{ type: 'spring', damping: 28, stiffness: 260 }}
+              className="relative w-72 max-w-[85vw] h-full bg-[#171717] border-r border-white/[0.08] flex flex-col z-10 p-3 overflow-y-auto"
             >
-              <div className="flex items-center justify-between pb-3 mb-3 border-b border-white/[0.08]">
-                <div className="flex items-center space-x-2.5">
+              <div className="flex items-center justify-between pb-3 mb-2 border-b border-white/[0.06]">
+                <div className="flex items-center space-x-2">
                   <img
                     src={redPandaImg}
-                    alt="Nova Red Panda"
-                    className="w-8 h-8 rounded-xl object-cover border border-orange-400/40"
+                    alt="Nova AI"
+                    className="w-6 h-6 rounded-full object-cover border border-orange-400/40"
                   />
-                  <span className="font-semibold text-sm text-slate-100 flex items-center space-x-1">
-                    <span>Nova AI</span>
-                    <Sparkles className="w-3.5 h-3.5 text-orange-400" />
-                  </span>
+                  <span className="font-semibold text-sm text-neutral-100">Nova AI</span>
                 </div>
                 <button
                   type="button"
                   onClick={onCloseMobile}
                   aria-label="Close navigation menu"
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] cursor-pointer"
+                  className="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-100 hover:bg-white/[0.06] cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -308,10 +318,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 type="button"
                 onClick={() => handleNewConversation(true)}
-                className="w-full mb-4 flex items-center justify-center space-x-2 px-3 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                className="w-full mb-3 flex items-center space-x-2 px-2.5 py-2 rounded-lg text-[13px] font-medium text-neutral-100 hover:bg-white/[0.07] cursor-pointer"
               >
-                <Plus className="w-4 h-4" />
-                <span>New Conversation</span>
+                <SquarePen className="w-4 h-4 text-orange-400" />
+                <span>New chat</span>
               </button>
 
               {renderLinks(false, true)}

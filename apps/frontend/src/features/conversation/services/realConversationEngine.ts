@@ -117,8 +117,16 @@ export async function executeRealStreamingResponse(
           : null;
         if (data?.verification?.execution_status === 'NEEDS_APPROVAL' && pendingCall?.approval_id) {
           const toolName = String(pendingCall.tool_name || 'system_control');
-          const toolAction = String(pendingCall.arguments?.action || 'action');
-          const title = `Execute ${toolName} (${toolAction}) on this Windows machine?`;
+          const toolAction = String(
+            pendingCall.arguments?.action ||
+              pendingCall.arguments?.app_name ||
+              pendingCall.arguments?.appName ||
+              'action'
+          );
+          const title =
+            toolName === 'open_application'
+              ? `Launch application "${toolAction}" on this Windows machine?`
+              : `Execute ${toolName} (${toolAction}) on this Windows machine?`;
           emitUpdate({
             isComplete: true,
             thinkingStage: undefined,
@@ -340,7 +348,8 @@ export async function executeRealStreamingResponse(
     console.warn('Backend chat inference unavailable, attempting local Ollama direct fallback:', chatErr);
   }
 
-  // 3. Resilient Local Fallback: Direct Ollama Execution
+  // 3. Resilient Local Fallback: Direct Ollama Execution (non-Electron browser mode only)
+  let fallbackErrorDetail = 'No inference endpoint responded.';
   try {
     const ollamaUrl = `${APP_CONFIG.ollamaBaseUrl}/api/generate`;
     const res = await fetch(ollamaUrl, {
@@ -350,6 +359,8 @@ export async function executeRealStreamingResponse(
         model: 'qwen3:8b',
         prompt,
         stream: false,
+        think: false,
+        keep_alive: '15m',
       }),
       signal: abortSignal,
     });
@@ -366,22 +377,29 @@ export async function executeRealStreamingResponse(
         });
         return;
       }
+      fallbackErrorDetail = 'Ollama returned an empty response body.';
+    } else if (res.status === 404) {
+      fallbackErrorDetail = "Model 'qwen3:8b' was not found in Ollama.";
+    } else {
+      fallbackErrorDetail = `Ollama returned HTTP ${res.status}.`;
     }
-  } catch (ollamaErr) {
+  } catch (ollamaErr: any) {
+    if (ollamaErr?.name === 'AbortError') return;
+    fallbackErrorDetail = `Ollama request error (${ollamaErr?.name || 'NetworkError'}: ${ollamaErr?.message || 'connection failed'}).`;
     console.error('All inference strategies failed:', ollamaErr);
   }
 
-  // 4. If all fail, display transparent error (Never fake or return mock generic response)
+  // 4. If all fail, display transparent diagnostic error (Never fake or return mock generic response)
   onUpdate({
     isComplete: true,
     thinkingStage: undefined,
-    streamingContent: 'Unable to reach local AI inference engine (Ollama on http://127.0.0.1:11434). Please ensure Ollama is running and qwen3:8b is loaded.',
+    streamingContent: `Local inference failed: ${fallbackErrorDetail}`,
     blocks: [
       {
         id: `b-err-${Date.now()}`,
         type: 'markdown',
         content:
-          '**Error**: Unable to reach local AI inference engine (Ollama on `http://127.0.0.1:11434`).\n\nPlease ensure Ollama service is active and `qwen3:8b` is loaded.',
+          `**Error**: Local inference failed (${fallbackErrorDetail}).\n\nEndpoint: \`${APP_CONFIG.ollamaBaseUrl}\` • Model: \`qwen3:8b\`.\nIf using Nova Desktop, sign in and ensure the FastAPI backend is running on \`${APP_CONFIG.backendBaseUrl}\`.`,
       },
     ],
   });

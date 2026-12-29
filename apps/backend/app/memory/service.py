@@ -4,6 +4,7 @@ Provides decoupled asynchronous business service abstractions:
 MemoryService, ConversationMemoryService, WorkspaceMemoryService, ProjectMemoryService, and UserMemoryService.
 """
 
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import structlog
 
@@ -26,6 +27,8 @@ from app.memory.schemas import (
     MemoryEntryResponse,
     MemoryStatisticsSchema,
 )
+from app.vector_memory.embedding_models import OllamaNeuralEmbeddingProvider
+from app.vector_memory.sqlite_vector_store import PersistentSQLiteVectorStore
 
 logger = structlog.get_logger(__name__)
 
@@ -33,56 +36,105 @@ logger = structlog.get_logger(__name__)
 class MemoryService:
     """Core Memory Business Service handling CRUD, search, merge, split, and statistics."""
 
-    def __init__(self, repository: MemoryRepository) -> None:
+    def __init__(
+        self,
+        repository: MemoryRepository,
+        vector_store: Optional[PersistentSQLiteVectorStore] = None,
+        embedding_provider: Optional[OllamaNeuralEmbeddingProvider] = None,
+    ) -> None:
         self.repository = repository
+        self.vector_store = vector_store
+        self.embedding_provider = embedding_provider
         self.scoring_engine = MemoryScoringEngine()
-        self.memory_manager = MemoryManager(repository=repository, scoring_engine=self.scoring_engine)
-        self.search_engine = MemorySearch(repository=repository, scoring_engine=self.scoring_engine)
+        self.memory_manager = MemoryManager(
+            repository=repository,
+            scoring_engine=self.scoring_engine,
+            vector_store=vector_store,
+            embedding_provider=embedding_provider,
+        )
+        self.search_engine = MemorySearch(
+            repository=repository,
+            scoring_engine=self.scoring_engine,
+            vector_store=vector_store,
+            embedding_provider=embedding_provider,
+        )
         self.cleaner = MemoryCleaner(repository=repository)
         self.indexer = MemoryIndexer(repository=repository)
         self.stats_tracker = MemoryStatisticsTracker(repository=repository)
         logger.info("memory_service_initialized")
 
-    async def create_memory(self, schema: MemoryEntryCreate) -> MemoryEntryResponse:
-        """Creates a memory entry."""
-        return await self.memory_manager.create_memory(schema)
+    async def create_memory(
+        self, schema: MemoryEntryCreate, owner_user_id: Optional[str] = None
+    ) -> MemoryEntryResponse:
+        """Creates a memory entry bound to owner_user_id."""
+        return await self.memory_manager.create_memory(schema, owner_user_id=owner_user_id)
 
-    async def get_memory(self, memory_id: str) -> Optional[MemoryEntryResponse]:
-        """Fetches memory entry by ID and increments access count."""
-        entry = await self.repository.get_entry_by_id(memory_id)
+    async def get_memory(
+        self, memory_id: str, owner_user_id: Optional[str] = None
+    ) -> Optional[MemoryEntryResponse]:
+        """Fetches memory entry by ID (owner-scoped) and increments access count."""
+        entry = await self.repository.get_entry_by_id(memory_id, user_id=owner_user_id)
         if not entry:
             return None
         await self.repository.increment_access_count(memory_id)
         self.stats_tracker.record_retrieval(latency_ms=1.2)
         return self.search_engine._to_response(entry)
 
-    async def update_memory(self, memory_id: str, schema: MemoryEntryUpdate) -> MemoryEntryResponse:
-        """Updates a memory entry."""
-        return await self.memory_manager.update_memory(memory_id, schema)
+    async def update_memory(
+        self, memory_id: str, schema: MemoryEntryUpdate, owner_user_id: Optional[str] = None
+    ) -> MemoryEntryResponse:
+        """Updates a memory entry (owner-scoped)."""
+        return await self.memory_manager.update_memory(memory_id, schema, owner_user_id=owner_user_id)
 
-    async def delete_memory(self, memory_id: str) -> bool:
-        """Deletes a memory entry."""
-        return await self.memory_manager.delete_memory(memory_id)
+    async def delete_memory(self, memory_id: str, owner_user_id: Optional[str] = None) -> bool:
+        """Deletes a memory entry (owner-scoped)."""
+        return await self.memory_manager.delete_memory(memory_id, owner_user_id=owner_user_id)
 
-    async def archive_memory(self, memory_id: str) -> MemoryEntryResponse:
-        """Archives a memory entry."""
-        return await self.memory_manager.archive_memory(memory_id)
+    async def archive_memory(
+        self, memory_id: str, owner_user_id: Optional[str] = None
+    ) -> MemoryEntryResponse:
+        """Archives a memory entry (owner-scoped)."""
+        return await self.memory_manager.archive_memory(memory_id, owner_user_id=owner_user_id)
 
-    async def pin_memory(self, memory_id: str) -> MemoryEntryResponse:
-        """Pins a memory entry."""
-        return await self.memory_manager.pin_memory(memory_id)
+    async def pin_memory(
+        self, memory_id: str, owner_user_id: Optional[str] = None
+    ) -> MemoryEntryResponse:
+        """Pins a memory entry (owner-scoped)."""
+        return await self.memory_manager.pin_memory(memory_id, owner_user_id=owner_user_id)
 
-    async def restore_memory(self, memory_id: str) -> MemoryEntryResponse:
-        """Restores an archived memory entry."""
-        return await self.memory_manager.restore_memory(memory_id)
+    async def restore_memory(
+        self, memory_id: str, owner_user_id: Optional[str] = None
+    ) -> MemoryEntryResponse:
+        """Restores an archived memory entry (owner-scoped)."""
+        return await self.memory_manager.restore_memory(memory_id, owner_user_id=owner_user_id)
 
-    async def search(self, query: str, workspace: Optional[str] = None, limit: int = 20) -> List[MemoryEntryResponse]:
-        """Performs multi-criteria memory search."""
+    async def search(
+        self,
+        query: str,
+        workspace: Optional[str] = None,
+        owner_user_id: Optional[str] = None,
+        limit: int = 20,
+    ) -> List[MemoryEntryResponse]:
+        """Performs multi-criteria memory search (owner-scoped)."""
         self.stats_tracker.record_retrieval(latency_ms=2.1)
-        return await self.search_engine.search_text(query=query, workspace=workspace, limit=limit)
+        return await self.search_engine.search_text(
+            query=query, workspace=workspace, user_id=owner_user_id, limit=limit
+        )
 
-    async def get_statistics(self) -> MemoryStatisticsSchema:
-        """Returns platform statistics summary."""
+    async def get_statistics(self, owner_user_id: Optional[str] = None) -> MemoryStatisticsSchema:
+        """Returns owner-scoped statistics summary."""
+        if owner_user_id is not None:
+            counts = await self.repository.get_statistics_counts(user_id=owner_user_id)
+            return MemoryStatisticsSchema(
+                memory_count=counts.get("memory_count", 0),
+                workspace_count=counts.get("workspace_count", 0),
+                project_count=counts.get("project_count", 0),
+                compression_ratio=1.0,
+                retrieval_count=0,
+                search_latency_ms=0.0,
+                storage_usage_bytes=0,
+                timestamp=datetime.now(timezone.utc),
+            )
         return await self.stats_tracker.get_statistics()
 
 

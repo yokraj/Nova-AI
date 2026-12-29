@@ -47,10 +47,30 @@ export const ApprovalActivity: React.FC<ApprovalActivityProps> = ({
             <span>Reject</span>
           </button>
         </div>
-      ) : (
+      ) : data.status === 'executing' ? (
         <div className="flex items-center space-x-2 text-cyan-300 font-bold">
+          <ShieldAlert className="w-4 h-4 text-cyan-400 animate-spin" />
+          <span>Approved — executing action on Windows...</span>
+        </div>
+      ) : data.status === 'executed' ? (
+        <div className="flex items-center space-x-2 text-emerald-300 font-bold">
           <ShieldCheck className="w-4 h-4 text-emerald-400" />
-          <span>Status: Action {data.status.toUpperCase()} by owner.</span>
+          <span>Status: Approved & EXECUTED (verified).</span>
+        </div>
+      ) : data.status === 'failed' ? (
+        <div className="flex items-center space-x-2 text-rose-300 font-bold">
+          <X className="w-4 h-4 text-rose-400" />
+          <span>Status: Approved, but execution FAILED.</span>
+        </div>
+      ) : data.status === 'rejected' ? (
+        <div className="flex items-center space-x-2 text-rose-300 font-bold">
+          <X className="w-4 h-4 text-rose-400" />
+          <span>Status: Action REJECTED by owner (not executed).</span>
+        </div>
+      ) : (
+        <div className="flex items-center space-x-2 text-amber-300 font-bold">
+          <ShieldCheck className="w-4 h-4 text-amber-400" />
+          <span>Status: Approved — awaiting execution.</span>
         </div>
       )}
     </div>

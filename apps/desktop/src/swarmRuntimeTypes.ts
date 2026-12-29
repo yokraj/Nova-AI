@@ -66,6 +66,10 @@ export interface SwarmRuntimeModule {
       approvalTimeoutMs?: number;
       maxTaskRetries?: number;
       memoryBridge?: unknown;
+      persistVerifiedOutcomes?: boolean;
+      useLocalLlmPlanner?: boolean;
+      allowDeterministicFallback?: boolean;
+      project?: string;
       onTraceEvent?: (event: {
         sequence: number;
         eventId: string;
@@ -91,6 +95,8 @@ export interface SwarmRuntimeModule {
     start(port?: number): Promise<boolean>;
     stop(): Promise<void>;
     getSessionSecret(): string;
+    isRunning?(): boolean;
+    getLastStartError?(): { code: string; port: number; message: string } | null;
   };
   NativeBridgeClient: new (baseUrl?: string) => {
     executeNative(request: {
@@ -116,6 +122,11 @@ export interface SwarmRuntimeModule {
   };
   SwarmMemoryBridge: new (options?: {
     baseUrl?: string;
+    isAuthenticated?: boolean;
+    workspace?: string;
+    project?: string;
+    semantic?: boolean;
+    minSimilarity?: number;
     limit?: number;
     maxTextLength?: number;
     timeoutMs?: number;

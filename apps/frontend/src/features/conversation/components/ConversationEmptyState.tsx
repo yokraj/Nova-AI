@@ -1,58 +1,44 @@
 import React from 'react';
-import { motion } from 'framer-motion';
-import { Sparkles, Code, Cpu, ShieldCheck } from 'lucide-react';
-import novaCoreImg from '@/assets/red-panda-core.jpg';
+import { AppWindow, Cpu, FileText, Sparkles } from 'lucide-react';
+import redPandaImg from '@/assets/red-panda-core.jpg';
 
 interface ConversationEmptyStateProps {
   onSelectPrompt: (prompt: string) => void;
-  className?: string;
 }
+
+const STARTERS = [
+  { label: 'Show my system info', prompt: 'Show my system info (hostname, CPU, and RAM).', icon: Cpu },
+  { label: 'Open Notepad', prompt: 'Open Notepad on my computer.', icon: AppWindow },
+  { label: 'List installed apps', prompt: 'What applications are installed?', icon: FileText },
+  { label: 'Explain how you work', prompt: 'Explain how Nova AI works locally in one short paragraph.', icon: Sparkles },
+];
 
 export const ConversationEmptyState: React.FC<ConversationEmptyStateProps> = ({
   onSelectPrompt,
-  className,
 }) => {
-  const suggestions = [
-    { title: 'Explain quantum computing', subtitle: 'Physics & Superposition Theory', icon: Sparkles },
-    { title: 'Write a Python program to sort a list', subtitle: 'QuickSort Algorithms & Benchmarks', icon: Code },
-    { title: 'Analyze my Nova project', subtitle: 'Multi-Agent Monorepo Architecture', icon: Cpu },
-    { title: 'Turn on my lights', subtitle: 'Smart Home Device Control & Approval UX', icon: ShieldCheck },
-  ];
-
   return (
-    <div className="flex flex-col items-center justify-center py-12 px-4 space-y-6 text-center select-none">
-      {/* Official Nova Core Mini Visual Authority */}
-      <motion.div
-        animate={{ scale: [1, 1.04, 1] }}
-        transition={{ duration: 4, repeat: Infinity, ease: 'easeInOut' }}
-        className="w-36 h-36 rounded-full overflow-hidden border-2 border-cyan-400 shadow-[0_0_50px_rgba(0,240,255,0.4)] flex items-center justify-center cursor-pointer"
-      >
-        <img src={novaCoreImg} alt="Nova Core" className="w-full h-full object-cover rounded-full" />
-      </motion.div>
-
-      <div className="space-y-2">
-        <h2 className="text-2xl font-extrabold text-slate-100 tracking-tight">What shall we explore?</h2>
-        <p className="text-xs text-slate-400 font-mono max-w-md">
-          Ask Nova about science, coding, architecture, device orchestration, or project automation
-        </p>
-      </div>
-
-      {/* 4 Capability Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-2xl w-full text-left font-sans">
-        {suggestions.map((s, idx) => {
+    <div className="min-h-[60vh] flex flex-col items-center justify-center text-center px-4">
+      <img
+        src={redPandaImg}
+        alt="Nova AI"
+        className="w-12 h-12 rounded-full object-cover border border-orange-400/30 mb-4"
+      />
+      <h2 className="text-2xl sm:text-3xl font-semibold text-white tracking-tight mb-6">
+        What can I help with?
+      </h2>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full max-w-xl">
+        {STARTERS.map((s) => {
           const Icon = s.icon;
           return (
-            <div
-              key={idx}
-              onClick={() => onSelectPrompt(s.title)}
-              className="p-4 rounded-2xl bg-slate-900/80 border border-slate-800/90 hover:border-cyan-500/50 hover:bg-slate-900 transition-all cursor-pointer space-y-1.5 group shadow-xl"
+            <button
+              key={s.label}
+              type="button"
+              onClick={() => onSelectPrompt(s.prompt)}
+              className="flex items-center space-x-2.5 px-3.5 py-2.5 rounded-2xl bg-[#2f2f2f]/70 hover:bg-[#2f2f2f] border border-white/[0.06] hover:border-white/[0.14] text-left text-sm text-neutral-200 transition-colors cursor-pointer"
             >
-              <div className="flex items-center space-x-2 text-cyan-400 group-hover:text-cyan-300 font-bold text-xs">
-                <Icon className="w-4 h-4" />
-                <span>{s.title}</span>
-              </div>
-              <p className="text-[11px] text-slate-400 font-mono">{s.subtitle}</p>
-            </div>
+              <Icon className="w-4 h-4 text-orange-400 shrink-0" />
+              <span className="truncate">{s.label}</span>
+            </button>
           );
         })}
       </div>

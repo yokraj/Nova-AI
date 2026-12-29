@@ -522,11 +522,41 @@ export class NativeBridgeServer {
     return null;
   }
 
+  private startPromise: Promise<boolean> | null = null;
+  private lastStartError: { code: string; port: number; message: string } | null = null;
+
+  isRunning(): boolean {
+    return Boolean(this.server?.listening);
+  }
+
+  getLastStartError(): { code: string; port: number; message: string } | null {
+    return this.lastStartError ? { ...this.lastStartError } : null;
+  }
+
   start(port: number = 3001): Promise<boolean> {
+    if (this.server?.listening) {
+      if (this.port === port) {
+        this.lastStartError = null;
+        return Promise.resolve(true);
+      }
+      this.lastStartError = {
+        code: 'PORT_MISMATCH',
+        port,
+        message: `Native Bridge already listening on port ${this.port}; refusing duplicate start on port ${port}.`,
+      };
+      console.error('[NativeBridge] Start rejected:', this.lastStartError);
+      return Promise.resolve(false);
+    }
+
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+
     this.port = port;
-    this.cleanupStaleSessionFile();
-    return new Promise((resolve) => {
-      this.server = http.createServer(async (req, res) => {
+    this.lastStartError = null;
+
+    this.startPromise = new Promise<boolean>((resolve) => {
+      const server = http.createServer(async (req, res) => {
         // Dynamic CORS & Localhost origin evaluation
         const reqOrigin = req.headers.origin;
         const remoteAddress = req.socket.remoteAddress;
@@ -629,7 +659,25 @@ export class NativeBridgeServer {
         }
       });
 
-      this.server.listen(this.port, '127.0.0.1', () => {
+      server.on('error', (err: NodeJS.ErrnoException) => {
+        const code = err?.code || 'SERVER_ERROR';
+        this.lastStartError = {
+          code,
+          port,
+          message: err?.message || 'Native Bridge failed to bind loopback listener.',
+        };
+        console.error('[NativeBridge] Failed to start:', this.lastStartError);
+        if (this.server === server) {
+          this.server = null;
+        }
+        this.startPromise = null;
+        resolve(false);
+      });
+
+      server.listen(port, '127.0.0.1', () => {
+        this.server = server;
+        this.lastStartError = null;
+        this.cleanupStaleSessionFile();
         this.writeSessionFile();
         if (!this.rotationTimer) {
           this.rotationTimer = setInterval(() => {
@@ -637,13 +685,12 @@ export class NativeBridgeServer {
           }, 60 * 60 * 1000);
           this.rotationTimer.unref?.();
         }
+        this.startPromise = null;
         resolve(true);
       });
-
-      this.server.on('error', () => {
-        resolve(false);
-      });
     });
+
+    return this.startPromise;
   }
 
   stop(): Promise<void> {
@@ -652,9 +699,13 @@ export class NativeBridgeServer {
       this.rotationTimer = null;
     }
     this.removeSessionFile();
+    const activeServer = this.server;
+    this.server = null;
+    this.startPromise = null;
+    this.lastStartError = null;
     return new Promise((resolve) => {
-      if (this.server) {
-        this.server.close(() => resolve());
+      if (activeServer && activeServer.listening) {
+        activeServer.close(() => resolve());
       } else {
         resolve();
       }

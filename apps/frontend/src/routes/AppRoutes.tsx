@@ -11,6 +11,7 @@ const MemoryPage = lazy(() => import('@/pages/MemoryPage'));
 const KnowledgePage = lazy(() => import('@/pages/KnowledgePage'));
 const RepositoriesPage = lazy(() => import('@/pages/RepositoriesPage'));
 const AgentsPage = lazy(() => import('@/pages/AgentsPage'));
+const SwarmPage = lazy(() => import('@/pages/SwarmPage'));
 const MissionControlPage = lazy(() => import('@/pages/MissionControlPage'));
 const SkillsPage = lazy(() => import('@/pages/SkillsPage'));
 const WorkflowsPage = lazy(() => import('@/pages/WorkflowsPage'));
@@ -108,6 +109,14 @@ export const AppRoutes: React.FC = () => {
           element={
             <Suspense fallback={<PageFallback />}>
               <AgentsPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="swarm"
+          element={
+            <Suspense fallback={<PageFallback />}>
+              <SwarmPage />
             </Suspense>
           }
         />

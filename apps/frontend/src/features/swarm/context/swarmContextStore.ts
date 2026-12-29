@@ -1,4 +1,5 @@
 import { SwarmContext, SwarmConflict, SwarmTask } from '../types/swarm';
+import { ReadOnlyMemoryItem } from './swarmMemoryBridge';
 
 export interface ScopedTaskContext {
   goal: string;
@@ -7,6 +8,7 @@ export interface ScopedTaskContext {
   assignedAgentName: string;
   taskDescription: string;
   dependencyOutputs: Record<string, string>;
+  memoryReferences?: Array<{ id: string; content: string; untrustedReference: true }>;
 }
 
 const DEFAULT_MAX_DEP_CHARS = 400;
@@ -15,6 +17,7 @@ const DEFAULT_MAX_TOTAL_CHARS = 1500;
 export class SwarmContextStore {
   private context: SwarmContext;
   private verifiedTaskIds = new Set<string>();
+  private untrustedMemories: ReadOnlyMemoryItem[] = [];
 
   constructor(missionId: string, goal: string) {
     this.context = {
@@ -75,6 +78,15 @@ export class SwarmContextStore {
     this.context.conflicts.push(conflict);
   }
 
+  setUntrustedMemoryReferences(items: ReadOnlyMemoryItem[]): void {
+    this.untrustedMemories = items.slice(0, 5).map((m) => ({
+      ...m,
+      content: String(m.content || '').slice(0, 300),
+      untrustedReference: true as const,
+    }));
+    this.context.memoryReferences = this.untrustedMemories.map((m) => m.id);
+  }
+
   getContext(): SwarmContext {
     return { ...this.context };
   }
@@ -104,6 +116,12 @@ export class SwarmContextStore {
       totalChars += bounded.length;
     }
 
+    const memoryReferences = this.untrustedMemories.map((m) => ({
+      id: m.id,
+      content: m.content,
+      untrustedReference: true as const,
+    }));
+
     return {
       goal: this.context.goal.slice(0, 500),
       taskId: task.taskId,
@@ -111,6 +129,7 @@ export class SwarmContextStore {
       assignedAgentName: task.assignedAgentName,
       taskDescription: task.description.slice(0, 500),
       dependencyOutputs,
+      memoryReferences,
     };
   }
 }

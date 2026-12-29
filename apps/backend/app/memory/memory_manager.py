@@ -4,6 +4,7 @@ Implements MemoryManager providing core Memory CRUD, pin/archive operations,
 restoration, memory merging, and memory splitting.
 """
 
+import asyncio
 from typing import Any, Dict, List, Optional
 import structlog
 
@@ -11,6 +12,8 @@ from app.memory.repository import MemoryRepository
 from app.memory.schemas import MemoryEntryCreate, MemoryEntryUpdate, MemoryEntryResponse
 from app.memory.memory_scoring import MemoryScoringEngine
 from app.memory.exceptions import MemoryNotFoundError
+from app.vector_memory.embedding_models import OllamaNeuralEmbeddingProvider
+from app.vector_memory.sqlite_vector_store import PersistentSQLiteVectorStore, compute_content_hash
 
 logger = structlog.get_logger(__name__)
 
@@ -22,13 +25,52 @@ class MemoryManager:
         self,
         repository: MemoryRepository,
         scoring_engine: Optional[MemoryScoringEngine] = None,
+        vector_store: Optional[PersistentSQLiteVectorStore] = None,
+        embedding_provider: Optional[OllamaNeuralEmbeddingProvider] = None,
     ) -> None:
         self.repository = repository
         self.scoring_engine = scoring_engine or MemoryScoringEngine()
+        self.vector_store = vector_store
+        self.embedding_provider = embedding_provider
         logger.info("memory_manager_initialized")
 
-    async def create_memory(self, schema: MemoryEntryCreate) -> MemoryEntryResponse:
-        """Creates a new memory entry."""
+    async def _sync_vector(self, entry: Any) -> None:
+        if not self.vector_store or not self.embedding_provider:
+            return
+        user_id = getattr(entry, "user_id", None)
+        if not user_id or user_id == "system_user":
+            # Never embed memories with unresolved ownership
+            return
+        text = f"{entry.title}\n{entry.content}".strip()
+        if not text:
+            return
+        content_hash = compute_content_hash(text)
+        existing_hash = await asyncio.to_thread(
+            self.vector_store.get_content_hash, entry.id, user_id
+        )
+        if existing_hash == content_hash:
+            return
+        try:
+            vec = await self.embedding_provider.generate_vector(text)
+            await asyncio.to_thread(
+                self.vector_store.upsert,
+                entry.id,
+                user_id,
+                vec,
+                self.embedding_provider.model_name,
+                entry.workspace or "Nova",
+                entry.project,
+                bool(entry.is_archived),
+                content_hash,
+            )
+        except Exception as exc:
+            logger.warning("memory_vector_sync_skipped", memory_id=entry.id, error=str(exc))
+
+    async def create_memory(
+        self, schema: MemoryEntryCreate, owner_user_id: Optional[str] = None
+    ) -> MemoryEntryResponse:
+        """Creates a new memory entry bound to the authoritative authenticated owner_user_id."""
+        effective_user_id = owner_user_id if owner_user_id is not None else schema.user_id
         entry = await self.repository.create_entry(
             title=schema.title,
             content=schema.content,
@@ -36,7 +78,7 @@ class MemoryManager:
             memory_type=schema.memory_type.value if hasattr(schema.memory_type, "value") else schema.memory_type,
             workspace=schema.workspace,
             project=schema.project,
-            user_id=schema.user_id,
+            user_id=effective_user_id,
             importance=schema.importance,
             confidence=schema.confidence,
             is_pinned=schema.is_pinned,
@@ -44,34 +86,46 @@ class MemoryManager:
             tags=schema.tags,
             metadata_json=schema.metadata,
         )
+        await self._sync_vector(entry)
         return self._to_response(entry)
 
-    async def update_memory(self, memory_id: str, schema: MemoryEntryUpdate) -> MemoryEntryResponse:
-        """Updates fields of an existing memory entry."""
+    async def update_memory(
+        self, memory_id: str, schema: MemoryEntryUpdate, owner_user_id: Optional[str] = None
+    ) -> MemoryEntryResponse:
+        """Updates fields of an existing memory entry (owner-scoped)."""
         kwargs = schema.model_dump(exclude_unset=True)
+        kwargs.pop("user_id", None)
         if "memory_type" in kwargs and hasattr(kwargs["memory_type"], "value"):
             kwargs["memory_type"] = kwargs["memory_type"].value
 
-        entry = await self.repository.update_entry(memory_id, **kwargs)
+        entry = await self.repository.update_entry(memory_id, user_id=owner_user_id, **kwargs)
+        await self._sync_vector(entry)
         return self._to_response(entry)
 
-    async def delete_memory(self, memory_id: str) -> bool:
-        """Deletes a memory entry."""
-        return await self.repository.delete_entry(memory_id)
+    async def delete_memory(self, memory_id: str, owner_user_id: Optional[str] = None) -> bool:
+        """Deletes a memory entry (owner-scoped)."""
+        deleted = await self.repository.delete_entry(memory_id, user_id=owner_user_id)
+        if deleted and self.vector_store and owner_user_id:
+            await asyncio.to_thread(self.vector_store.delete, memory_id, owner_user_id)
+        return deleted
 
-    async def archive_memory(self, memory_id: str) -> MemoryEntryResponse:
-        """Archives a memory entry."""
-        entry = await self.repository.update_entry(memory_id, is_archived=True)
+    async def archive_memory(self, memory_id: str, owner_user_id: Optional[str] = None) -> MemoryEntryResponse:
+        """Archives a memory entry (owner-scoped)."""
+        entry = await self.repository.update_entry(memory_id, user_id=owner_user_id, is_archived=True)
+        if self.vector_store and owner_user_id:
+            await asyncio.to_thread(self.vector_store.set_archived, memory_id, owner_user_id, True)
         return self._to_response(entry)
 
-    async def pin_memory(self, memory_id: str) -> MemoryEntryResponse:
-        """Pins a memory entry to prevent automatic expiration/archival."""
-        entry = await self.repository.update_entry(memory_id, is_pinned=True)
+    async def pin_memory(self, memory_id: str, owner_user_id: Optional[str] = None) -> MemoryEntryResponse:
+        """Pins a memory entry to prevent automatic expiration/archival (owner-scoped)."""
+        entry = await self.repository.update_entry(memory_id, user_id=owner_user_id, is_pinned=True)
         return self._to_response(entry)
 
-    async def restore_memory(self, memory_id: str) -> MemoryEntryResponse:
-        """Restores an archived memory entry."""
-        entry = await self.repository.update_entry(memory_id, is_archived=False)
+    async def restore_memory(self, memory_id: str, owner_user_id: Optional[str] = None) -> MemoryEntryResponse:
+        """Restores an archived memory entry (owner-scoped)."""
+        entry = await self.repository.update_entry(memory_id, user_id=owner_user_id, is_archived=False)
+        if self.vector_store and owner_user_id:
+            await asyncio.to_thread(self.vector_store.set_archived, memory_id, owner_user_id, False)
         return self._to_response(entry)
 
     async def merge_memories(self, source_ids: List[str], target_title: str) -> MemoryEntryResponse:

@@ -9,13 +9,37 @@ export interface TaskVerificationResult {
   evidenceSummary: string;
 }
 
+function normalizePathForCompare(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+function pathsMatch(requested: string, actual: string): boolean {
+  const reqNorm = normalizePathForCompare(requested).replace(/^\.\//, '');
+  const actNorm = normalizePathForCompare(actual).replace(/^\.\//, '');
+  if (!reqNorm || !actNorm) return false;
+  if (actNorm === reqNorm) return true;
+  // Allow relative requested path to match resolved absolute workspace path
+  const isReqRelative = !reqNorm.startsWith('/') && !/^[a-z]:\//.test(reqNorm);
+  if (isReqRelative && actNorm.endsWith(`/${reqNorm}`)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Deterministic post-execution verifier for Swarm task outputs.
- * Never converts missing, ambiguous, or malformed evidence into success.
+ * Never converts missing, ambiguous, mismatched, or malformed evidence into success.
  * Keeps verification strictly separate from execution and approval.
  */
 export function verifySwarmTaskResult(
-  task: Pick<SwarmTask, 'taskId' | 'title' | 'toolName' | 'toolArguments'>,
+  task: Pick<SwarmTask, 'taskId' | 'title' | 'toolName' | 'toolArguments'> & {
+    expectedContent?: string;
+  },
   result: ToolResult | null | undefined
 ): TaskVerificationResult {
   if (!result || typeof result !== 'object') {
@@ -78,37 +102,89 @@ export function verifySwarmTaskResult(
     }
 
     case 'filesystem.read_file': {
-      const hasPath = typeof data?.path === 'string' && data.path.trim().length > 0;
+      const actualPath = typeof data?.path === 'string' && data.path.trim().length > 0 ? data.path.trim() : '';
       const hasContent = typeof data?.content === 'string';
-      if (!hasPath && !hasContent) {
+      if (!actualPath && !hasContent) {
         return {
           status: 'INCONCLUSIVE',
           reason: 'MISSING_FILE_READ_EVIDENCE',
           evidenceSummary: 'filesystem.read_file returned neither target path nor file content.',
         };
       }
+      const requestedPath =
+        typeof task.toolArguments?.path === 'string' && task.toolArguments.path.trim().length > 0
+          ? task.toolArguments.path.trim()
+          : '';
+      if (requestedPath && actualPath && !pathsMatch(requestedPath, actualPath)) {
+        return {
+          status: 'FAILED',
+          reason: 'READ_PATH_MISMATCH',
+          evidenceSummary: `Requested read path "${requestedPath}" did not match actual path "${actualPath}".`,
+        };
+      }
+      const expectedContent =
+        typeof task.expectedContent === 'string'
+          ? task.expectedContent
+          : typeof task.toolArguments?.expectedContent === 'string'
+            ? task.toolArguments.expectedContent
+            : undefined;
+      if (expectedContent !== undefined) {
+        if (!hasContent || data?.content !== expectedContent) {
+          return {
+            status: 'FAILED',
+            reason: 'READ_CONTENT_MISMATCH',
+            evidenceSummary: `Read content for "${actualPath || requestedPath}" did not match expected content.`,
+          };
+        }
+      }
       return {
         status: 'VERIFIED',
         reason: 'FILE_READ_VERIFIED',
-        evidenceSummary: summary || `Verified read evidence for ${String(data?.path ?? 'file')}.`,
+        evidenceSummary: summary || `Verified read evidence for ${actualPath || requestedPath || 'file'}.`,
       };
     }
 
     case 'filesystem.create_directory':
     case 'filesystem.create_file':
     case 'filesystem.write_file': {
-      const hasPath = typeof data?.path === 'string' && data.path.trim().length > 0;
-      if (!hasPath || result.verifiedState !== true) {
+      const actualPath = typeof data?.path === 'string' && data.path.trim().length > 0 ? data.path.trim() : '';
+      if (!actualPath || result.verifiedState !== true) {
         return {
           status: 'INCONCLUSIVE',
           reason: 'MISSING_FILESYSTEM_WRITE_EVIDENCE',
           evidenceSummary: `${toolName} lacked verified target path evidence.`,
         };
       }
+      const requestedPath =
+        typeof task.toolArguments?.path === 'string' && task.toolArguments.path.trim().length > 0
+          ? task.toolArguments.path.trim()
+          : '';
+      if (requestedPath && !pathsMatch(requestedPath, actualPath)) {
+        return {
+          status: 'FAILED',
+          reason: 'WRITE_PATH_MISMATCH',
+          evidenceSummary: `Requested path "${requestedPath}" did not match actual path "${actualPath}".`,
+        };
+      }
+      if (toolName === 'filesystem.write_file' || toolName === 'filesystem.create_file') {
+        const expectedContent =
+          typeof task.expectedContent === 'string'
+            ? task.expectedContent
+            : typeof task.toolArguments?.expectedContent === 'string'
+              ? task.toolArguments.expectedContent
+              : undefined;
+        if (expectedContent !== undefined && typeof data?.content === 'string' && data.content !== expectedContent) {
+          return {
+            status: 'FAILED',
+            reason: 'WRITE_CONTENT_MISMATCH',
+            evidenceSummary: `Written content for "${actualPath}" did not match expected content.`,
+          };
+        }
+      }
       return {
         status: 'VERIFIED',
         reason: 'FILESYSTEM_WRITE_VERIFIED',
-        evidenceSummary: summary || `Verified ${toolName} on ${String(data.path)}.`,
+        evidenceSummary: summary || `Verified ${toolName} on ${actualPath}.`,
       };
     }
 

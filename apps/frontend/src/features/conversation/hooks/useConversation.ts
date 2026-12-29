@@ -122,7 +122,11 @@ export function useConversation() {
     }
   };
 
-  const updateApprovalBlockStatus = (msgId: string, approvalId: string, status: 'approved' | 'rejected') => {
+  const updateApprovalBlockStatus = (
+    msgId: string,
+    approvalId: string,
+    status: 'approved' | 'executing' | 'executed' | 'failed' | 'rejected'
+  ) => {
     convState.setConversations((prev) =>
       prev.map((c) => {
         if (c.id === convState.activeConversationId) {
@@ -169,6 +173,12 @@ export function useConversation() {
       const totalGb = rd.totalMemoryBytes ? `${(Number(rd.totalMemoryBytes) / 1024 ** 3).toFixed(1)} GB` : '';
       lines.push(`- **RAM:** ${totalGb}${rd.usedMemoryPercent !== undefined ? ` (${String(rd.usedMemoryPercent)}% used)` : ''}`);
     }
+    if (rd.targetPath || rd.processId) {
+      const target = rd.targetPath ? `\`${String(rd.targetPath)}\`` : 'application';
+      const pid = rd.processId ? ` (PID \`${String(rd.processId)}\`)` : '';
+      const dur = typeof nativeResult.durationSeconds === 'number' ? ` in ${Math.round(nativeResult.durationSeconds * 1000)} ms` : '';
+      return `Verified Windows launch: ${target}${pid} is running${dur}.`;
+    }
     if (Array.isArray(rd.processDetails)) {
       lines.push(`- **Processes:** ${rd.processDetails.length} captured (sample: ${rd.processDetails.slice(0, 5).map((p: any) => `${p.name} (${p.pid})`).join(', ')})`);
     }
@@ -203,17 +213,24 @@ export function useConversation() {
   const handleApproveAction = async (msgId: string, approvalId: string) => {
     if (!approvalId) return;
     if (typeof window !== 'undefined' && window.novaDesktop?.respondInferenceApproval) {
+      updateApprovalBlockStatus(msgId, approvalId, 'executing');
       const ipcRes = await window.novaDesktop.respondInferenceApproval(approvalId, 'approve');
-      if (ipcRes.ok) {
+      if (ipcRes.ok && ipcRes.nativeResult?.status === 'COMPLETED') {
+        updateApprovalBlockStatus(msgId, approvalId, 'executed');
+        appendSingleResultBlock(
+          msgId,
+          `b-res-${approvalId}`,
+          formatNativeResultMarkdown(ipcRes.nativeResult)
+        );
+      } else if (ipcRes.ok) {
         updateApprovalBlockStatus(msgId, approvalId, 'approved');
-        if (ipcRes.nativeResult) {
-          appendSingleResultBlock(
-            msgId,
-            `b-res-${approvalId}`,
-            formatNativeResultMarkdown(ipcRes.nativeResult)
-          );
-        }
+        appendSingleResultBlock(
+          msgId,
+          `b-res-${approvalId}`,
+          'Action was approved by owner, but no desktop executor was matched for this tool type.'
+        );
       } else {
+        updateApprovalBlockStatus(msgId, approvalId, 'failed');
         appendSingleResultBlock(
           msgId,
           `b-err-${approvalId}`,

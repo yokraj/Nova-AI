@@ -196,7 +196,7 @@ test('SwarmMemoryBridge wired through BackendAuthManager refreshes on 401, skips
   mode = '403';
   const forbRes = await bridge.searchReadOnly('forbidden');
   assert.equal(forbRes.ok, false);
-  assert.equal(forbRes.error, 'MEMORY_UNAUTHORIZED');
+  assert.equal(forbRes.error, 'MEMORY_HTTP_403');
   assert.equal(refreshCalls, 1);
 
   // 3. Offline -> graceful MEMORY_UNAVAILABLE

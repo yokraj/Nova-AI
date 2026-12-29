@@ -8,6 +8,7 @@ export type SwarmTraceEventType =
   | 'RUN_CANCELLED'
   | 'PLAN_VALIDATED'
   | 'PLAN_INVALID'
+  | 'PLAN_FALLBACK'
   | 'EXECUTION_WAVE_STARTED'
   | 'TASK_QUEUED'
   | 'TASK_STARTED'
@@ -24,7 +25,8 @@ export type SwarmTraceEventType =
   | 'APPROVAL_TIMEOUT'
   | 'TASK_RETRY'
   | 'TASK_RETRY_EXHAUSTED'
-  | 'VERIFICATION_RESULT';
+  | 'VERIFICATION_RESULT'
+  | 'MEMORY_RETRIEVED';
 
 export interface SwarmTraceEvent {
   sequence: number;

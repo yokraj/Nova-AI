@@ -16,6 +16,17 @@ DEFAULT_VRAM_TOTAL_MB = 6144
 DEFAULT_VRAM_FREE_MB = 4493
 
 
+def _normalize_ollama_url(raw: Optional[str]) -> str:
+    val = (raw or "").strip().rstrip("/")
+    if not val:
+        return "http://127.0.0.1:11434"
+    if not val.startswith("http://") and not val.startswith("https://"):
+        val = f"http://{val}"
+    # Avoid connecting to wildcard bind address 0.0.0.0 on Windows clients
+    val = val.replace("://0.0.0.0", "://127.0.0.1")
+    return val
+
+
 class InferenceConfig(BaseModel):
     """Configuration settings for Enterprise Inference Gateway."""
 
@@ -30,7 +41,7 @@ class InferenceConfig(BaseModel):
         description="Opt-in larger fallback model (CPU/split offload on 6GB VRAM hosts)",
     )
     ollama_base_url: str = Field(
-        default_factory=lambda: os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"),
+        default_factory=lambda: _normalize_ollama_url(os.getenv("OLLAMA_HOST")),
         description="Ollama API base URL",
     )
     vllm_base_url: str = Field(default="http://localhost:8000", description="vLLM API base URL (local only)")

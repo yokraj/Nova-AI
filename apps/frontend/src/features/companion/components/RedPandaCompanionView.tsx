@@ -55,6 +55,7 @@ const STATE_BADGE_STYLE: Record<CompanionActivityState, string> = {
   approval_required: 'bg-amber-500/25 border-amber-400/70 text-amber-200',
   celebration: 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200',
   error: 'bg-rose-500/20 border-rose-500/60 text-rose-200',
+  sleeping: 'bg-slate-500/15 border-white/10 text-slate-400',
 };
 
 const FallbackPandaPortrait: React.FC<{ compact?: boolean }> = ({ compact }) => (

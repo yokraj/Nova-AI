@@ -700,7 +700,7 @@ test('SwarmMemoryBridge enforces read-only GET, auth fail-closed, bounds, and un
   });
   const unauthRes = await unauthBridge.searchReadOnly('secret');
   assert.equal(unauthRes.ok, false);
-  assert.equal(unauthRes.error, 'MEMORY_UNAUTHORIZED');
+  assert.equal(unauthRes.error, 'MEMORY_HTTP_401');
 
   // 4. Backend offline handled gracefully
   const offlineBridge = new SwarmMemoryBridge({

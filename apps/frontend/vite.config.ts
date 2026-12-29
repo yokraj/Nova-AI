@@ -6,7 +6,16 @@ import path from 'path';
 // https://vite.dev/config/
 export default defineConfig({
   base: './',
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: 'strip-crossorigin-for-electron-file-protocol',
+      transformIndexHtml(html) {
+        return html.replace(/ crossorigin(?=[\s>])/g, '');
+      },
+    },
+  ],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),

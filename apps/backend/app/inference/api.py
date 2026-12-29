@@ -14,6 +14,9 @@ from app.database.session import get_db
 from app.identity.infrastructure.rbac import PermissionChecker, ROLE_PERMISSIONS
 from app.security.secret_redactor import sanitize_and_bound_tool_output
 from app.inference.repository import InferenceRepository
+from app.memory.repository import MemoryRepository
+from app.memory.service import MemoryService
+from app.vector_memory.runtime import get_shared_embedding_provider, get_shared_vector_store
 from app.inference.service import (
     InferenceService,
     GatewayService,
@@ -50,7 +53,12 @@ async def chat_inference(
 ) -> Any:
     """Executes chat completion request through model routing and GPU scheduling."""
     user_id = claims.get("user_id")
-    service = InferenceService(repository=InferenceRepository(db))
+    memory_service = MemoryService(
+        repository=MemoryRepository(db),
+        vector_store=get_shared_vector_store(),
+        embedding_provider=get_shared_embedding_provider(),
+    )
+    service = InferenceService(repository=InferenceRepository(db), memory_service=memory_service)
     return await service.execute_chat(request, user_id=user_id)
 
 

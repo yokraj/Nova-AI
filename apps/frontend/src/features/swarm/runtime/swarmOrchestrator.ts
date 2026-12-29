@@ -55,6 +55,8 @@ export interface SwarmOrchestratorOptions {
   allowDeterministicFallback?: boolean;
   llmPlanner?: SwarmLlmPlanner;
   memoryBridge?: SwarmMemoryBridge;
+  persistVerifiedOutcomes?: boolean;
+  project?: string;
   onTraceEvent?: (event: SwarmTraceEvent) => void;
   recoveryPolicy?: SwarmRecoveryPolicy;
 }
@@ -98,6 +100,8 @@ export class SwarmOrchestrator {
   private allowDeterministicFallback?: boolean;
   private llmPlanner: SwarmLlmPlanner;
   private memoryBridge?: SwarmMemoryBridge;
+  private persistVerifiedOutcomes: boolean;
+  private project?: string;
   private onTraceEvent?: (event: SwarmTraceEvent) => void;
   private recoveryPolicy?: SwarmRecoveryPolicy;
 
@@ -125,6 +129,8 @@ export class SwarmOrchestrator {
     this.allowDeterministicFallback = options?.allowDeterministicFallback;
     this.llmPlanner = options?.llmPlanner ?? new SwarmLlmPlanner();
     this.memoryBridge = options?.memoryBridge;
+    this.persistVerifiedOutcomes = options?.persistVerifiedOutcomes ?? false;
+    this.project = options?.project;
     this.onTraceEvent = options?.onTraceEvent;
     this.recoveryPolicy = options?.recoveryPolicy;
   }
@@ -173,6 +179,21 @@ export class SwarmOrchestrator {
     let memoryReferences: Awaited<ReturnType<SwarmMemoryBridge['searchReadOnly']>>['items'] = [];
     if (this.memoryBridge) {
       const mem = await this.memoryBridge.searchReadOnly(goal);
+      const sourceIds = mem.ok ? mem.items.map((m) => m.id) : [];
+      trace.record({
+        eventType: 'MEMORY_RETRIEVED',
+        status: mem.ok ? 'INFO' : 'PLANNING',
+        message: mem.ok
+          ? `Retrieved ${mem.items.length} untrusted memory reference(s).`
+          : `Memory retrieval skipped (${mem.error || 'UNKNOWN'}).`,
+        metadata: {
+          ok: mem.ok,
+          count: mem.ok ? mem.items.length : 0,
+          sourceIds,
+          ...(mem.statusCode !== undefined ? { statusCode: mem.statusCode } : {}),
+          ...(mem.error ? { error: mem.error } : {}),
+        },
+      });
       if (mem.ok && mem.items.length > 0) {
         memoryReferences = mem.items;
         this.recordEvent(
@@ -186,25 +207,85 @@ export class SwarmOrchestrator {
     let agents: ReturnType<SwarmAgentSelector['selectAgentsForGoal']>;
     let tasks: ReturnType<SwarmTaskDecomposer['decomposeGoal']>['tasks'];
     let dependencies: ReturnType<SwarmTaskDecomposer['decomposeGoal']>['dependencies'];
+    const planStartedAt = Date.now();
+    let planningMode: 'llm' | 'deterministic_fallback' | 'deterministic' = this.useLocalLlmPlanner
+      ? 'llm'
+      : 'deterministic';
+    let fallbackReason: string | undefined;
+
     if (this.useLocalLlmPlanner) {
       const fullRoster = this.agentSelector.getAvailableRoster();
       const planned = await this.llmPlanner.planGoal(goal, fullRoster, {
         allowDeterministicFallback: this.allowDeterministicFallback,
         memoryReferences,
+        signal: this.runAbortController.signal,
       });
-      if (!planned.ok) {
-        this.recordEvent('FAILED', `LLM planning failed: ${planned.error || 'UNKNOWN'}`);
+      const planDurationMs = Date.now() - planStartedAt;
+      if (this.isCancelled || this.runAbortController.signal.aborted || planned.error === 'PLANNING_CANCELLED') {
+        trace.record({
+          eventType: 'RUN_CANCELLED',
+          status: 'CANCELLED',
+          message: 'Swarm run cancelled during planning.',
+          metadata: { planningMode: 'llm', durationMs: planDurationMs, reason: 'PLANNING_CANCELLED' },
+        });
+        this.recordEvent('CANCELLED', 'Swarm run cancelled during planning.');
         const contextStore = new SwarmContextStore(missionId, goal);
-        return this.synthesizer.synthesizeSwarmResult(
-          `swarm-${Date.now()}`,
+        if (memoryReferences.length > 0) {
+          contextStore.setUntrustedMemoryReferences(memoryReferences);
+        }
+        const cancelRes = this.synthesizer.synthesizeSwarmResult(
+          swarmId,
           missionId,
           goal,
           [],
           contextStore.getContext(),
           this.events,
           this.communicator.getMessages(),
-          Date.now() - startedAt
+          (Date.now() - startedAt) / 1000,
+          'CANCELLED'
         );
+        return { ...cancelRes, handoffs: this.communicator.getHandoffs(), trace: trace.getEvents(), executionWaves: [] };
+      }
+      if (!planned.ok) {
+        this.recordEvent('FAILED', `LLM planning failed: ${planned.error || 'UNKNOWN'}`);
+        trace.record({
+          eventType: 'RUN_FAILED',
+          status: 'FAILED',
+          message: `Swarm planning failed: ${planned.error || 'UNKNOWN'}.`,
+          metadata: {
+            planningMode: 'llm',
+            durationMs: planDurationMs,
+            ...(planned.attempts !== undefined ? { attempts: planned.attempts } : {}),
+            ...(planned.validationErrors ? { validationErrors: planned.validationErrors } : {}),
+            error: planned.error || 'UNKNOWN',
+          },
+        });
+        const contextStore = new SwarmContextStore(missionId, goal);
+        if (memoryReferences.length > 0) {
+          contextStore.setUntrustedMemoryReferences(memoryReferences);
+        }
+        const failRes = this.synthesizer.synthesizeSwarmResult(
+          swarmId,
+          missionId,
+          goal,
+          [],
+          contextStore.getContext(),
+          this.events,
+          this.communicator.getMessages(),
+          (Date.now() - startedAt) / 1000,
+          'FAILED'
+        );
+        return { ...failRes, handoffs: this.communicator.getHandoffs(), trace: trace.getEvents(), executionWaves: [] };
+      }
+      if (planned.planningMode === 'DETERMINISTIC_FALLBACK') {
+        planningMode = 'deterministic_fallback';
+        fallbackReason = String(planned.fallbackReason || 'LLM_PLANNING_FAILED').slice(0, 120);
+        trace.record({
+          eventType: 'PLAN_FALLBACK',
+          status: 'PLANNING',
+          message: `Fell back to deterministic planner (${fallbackReason}).`,
+          metadata: { planningMode, durationMs: planDurationMs, fallbackReason },
+        });
       }
       tasks = planned.tasks;
       dependencies = planned.dependencies;
@@ -213,7 +294,7 @@ export class SwarmOrchestrator {
         'PLANNING',
         planned.planningMode === 'LLM'
           ? `Dynamically selected ${agents.length} agent(s) and planned ${tasks.length} task(s) via local LLM (${planned.modelUsed}).`
-          : `Fell back to deterministic planner (${planned.fallbackReason}): ${agents.length} agent(s), ${tasks.length} task(s).`
+          : `Fell back to deterministic planner (${fallbackReason}): ${agents.length} agent(s), ${tasks.length} task(s).`
       );
     } else {
       agents = this.agentSelector.selectAgentsForGoal(goal);
@@ -249,6 +330,9 @@ export class SwarmOrchestrator {
         t.errorReason = 'PLAN_VALIDATION_FAILED';
       }
       const contextStore = new SwarmContextStore(missionId, goal);
+    if (memoryReferences.length > 0) {
+      contextStore.setUntrustedMemoryReferences(memoryReferences);
+    }
       const invalidRes = this.synthesizer.synthesizeSwarmResult(
         swarmId,
         missionId,
@@ -270,8 +354,11 @@ export class SwarmOrchestrator {
     trace.record({
       eventType: 'PLAN_VALIDATED',
       status: 'PLANNING',
-      message: `Plan validated: ${tasks.length} task(s) across ${validation.executionWaves.length} execution wave(s).`,
+      message: `Plan validated: ${tasks.length} task(s) across ${validation.executionWaves.length} execution wave(s) (mode=${planningMode}).`,
       metadata: {
+        planningMode,
+        ...(fallbackReason ? { fallbackReason } : {}),
+        durationMs: Date.now() - planStartedAt,
         taskCount: tasks.length,
         waveCount: validation.executionWaves.length,
         executionWaves: validation.executionWaves,
@@ -293,6 +380,9 @@ export class SwarmOrchestrator {
     });
 
     const contextStore = new SwarmContextStore(missionId, goal);
+    if (memoryReferences.length > 0) {
+      contextStore.setUntrustedMemoryReferences(memoryReferences);
+    }
     const taskRetries = new Map<string, number>();
     const agentById = new Map(agents.map((a) => [a.agentId, a]));
     const taskById = new Map(tasks.map((task) => [task.taskId, task]));
@@ -778,6 +868,22 @@ export class SwarmOrchestrator {
             });
             this.communicator.sendMessage(t.assignedAgentId, t.assignedAgentName, 'AGENT_RESULT', t.outputSummary);
             this.recordEvent('RUNNING', `Task completed: ${t.title} (${t.outputSummary})`, t.taskId, t.assignedAgentId);
+            if (this.memoryBridge && this.persistVerifiedOutcomes) {
+              try {
+                await this.memoryBridge.saveVerifiedOutcome({
+                  runId: swarmId,
+                  taskId: t.taskId,
+                  title: t.title,
+                  summary: t.outputSummary,
+                  status: t.state,
+                  verified: true,
+                  project: this.project,
+                  timestamp: t.completedAt,
+                });
+              } catch {
+                // Memory persistence is optional and must never fail a verified task
+              }
+            }
           } else if (toolRes.success && verification.status !== 'VERIFIED') {
             t.state = 'FAILED';
             t.errorReason = `VERIFICATION_${verification.status}: ${verification.reason}`;

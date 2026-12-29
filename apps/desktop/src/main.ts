@@ -30,6 +30,7 @@ const pendingChatApprovals = new Map<
   {
     toolName: string;
     action: string;
+    appName?: string;
     parameters: Record<string, unknown>;
     userId: string;
     createdAtMs: number;
@@ -44,18 +45,33 @@ const ALLOWLISTED_CHAT_SYSTEM_ACTIONS = new Set([
 const activeAppLaunches = new Set<string>();
 
 async function ensureNativeBridgeStarted(): Promise<boolean> {
-  if (bridgeStarted && bridgeServer) return true;
+  if (bridgeStarted && bridgeServer && (bridgeServer.isRunning ? bridgeServer.isRunning() : true)) {
+    return true;
+  }
   if (bridgeStartPromise) return bridgeStartPromise;
   bridgeStartPromise = (async () => {
+    const port = 3001;
     try {
       const { NativeBridgeServer } = loadSwarmRuntime();
       if (!bridgeServer) {
         bridgeApprovalSecret = crypto.randomBytes(32).toString('hex');
         bridgeServer = new NativeBridgeServer({ approvalSecret: bridgeApprovalSecret });
       }
-      bridgeStarted = await bridgeServer.start(3001);
-      return bridgeStarted;
-    } catch {
+      const ok = await bridgeServer.start(port);
+      bridgeStarted = ok;
+      if (!ok) {
+        const lastErr = bridgeServer.getLastStartError?.();
+        console.error('[Main] Native Bridge failed to start:', lastErr ?? { code: 'START_FAILED', port, message: 'Unknown startup failure.' });
+      }
+      return ok;
+    } catch (err) {
+      bridgeStarted = false;
+      const errObj = err as NodeJS.ErrnoException;
+      console.error('[Main] Native Bridge startup exception:', {
+        code: errObj?.code || 'EXCEPTION',
+        port,
+        message: errObj?.message || String(err),
+      });
       return false;
     } finally {
       bridgeStartPromise = null;
@@ -478,6 +494,12 @@ function registerIpcHandlers(): void {
                 ? (rec.arguments as Record<string, unknown>)
                 : {};
             const action = typeof args.action === 'string' ? args.action.toUpperCase().trim() : '';
+            const appName =
+              typeof args.app_name === 'string' && args.app_name.trim()
+                ? args.app_name.trim()
+                : typeof args.appName === 'string' && args.appName.trim()
+                  ? args.appName.trim()
+                  : undefined;
             const params =
               args.parameters && typeof args.parameters === 'object'
                 ? (args.parameters as Record<string, unknown>)
@@ -485,6 +507,7 @@ function registerIpcHandlers(): void {
             pendingChatApprovals.set(rec.approval_id, {
               toolName: typeof rec.tool_name === 'string' ? rec.tool_name : '',
               action,
+              appName,
               parameters: params,
               userId: authStatus.usernameOrEmail || 'authenticated-user',
               createdAtMs: Date.now(),
@@ -695,6 +718,82 @@ function registerIpcHandlers(): void {
         return { ok: true, decision: 'reject' };
       }
 
+      // Execute approved allowlisted open_application action once via Electron's private NativeBridgeServer
+      if (
+        pending &&
+        pending.toolName === 'open_application' &&
+        pending.appName &&
+        Date.now() - pending.createdAtMs <= 300_000
+      ) {
+        const launchKey = pending.appName.toLowerCase();
+        if (activeAppLaunches.has(launchKey)) {
+          return { ok: false, decision: 'approve', error: 'LAUNCH_ALREADY_IN_PROGRESS' };
+        }
+        activeAppLaunches.add(launchKey);
+        try {
+          const started = await ensureNativeBridgeStarted();
+          if (!started || !bridgeServer || !bridgeApprovalSecret) {
+            return { ok: false, decision: 'approve', error: 'NATIVE_BRIDGE_UNAVAILABLE' };
+          }
+          const sessionToken = bridgeServer.getSessionSecret();
+          if (!sessionToken) {
+            return { ok: false, decision: 'approve', error: 'MISSING_BRIDGE_SESSION' };
+          }
+          const target = { rawTarget: pending.appName };
+          const parameters: Record<string, unknown> = {};
+          const approvalToken = mintApprovalTokenForMain(bridgeApprovalSecret, {
+            userId: pending.userId,
+            capability: 'APPLICATION_CONTROL',
+            action: 'OPEN_APPLICATION',
+            target,
+            parameters,
+          });
+          const requestId = `chat-open-${crypto.randomBytes(6).toString('hex')}`;
+          const tNative = Date.now();
+          const { NativeBridgeClient } = loadSwarmRuntime();
+          const client = new NativeBridgeClient('http://127.0.0.1:3001');
+          const nativeRes = await client.executeNative({
+            requestId,
+            userId: pending.userId,
+            capability: 'APPLICATION_CONTROL',
+            action: 'OPEN_APPLICATION',
+            target,
+            parameters,
+            authorization: {
+              userId: pending.userId,
+              sessionToken,
+              approvalToken,
+              approvedBy: 'electron-main-user-approval',
+            },
+          });
+          console.info('[nova:inference:approval] open_application completed', {
+            requestId,
+            appName: pending.appName,
+            status: nativeRes.status,
+            errorReason: nativeRes.errorReason,
+            processId: nativeRes.resultData?.processId,
+            elapsedMs: Date.now() - tNative,
+          });
+          return {
+            ok: nativeRes.status === 'COMPLETED',
+            decision: 'approve',
+            nativeResult: {
+              status: nativeRes.status,
+              message: nativeRes.message,
+              resultData: nativeRes.resultData,
+              errorReason: nativeRes.errorReason,
+              durationSeconds: nativeRes.durationSeconds,
+            },
+            error:
+              nativeRes.status === 'COMPLETED'
+                ? undefined
+                : nativeRes.errorReason || nativeRes.message || 'LAUNCH_FAILED',
+          };
+        } finally {
+          activeAppLaunches.delete(launchKey);
+        }
+      }
+
       // Execute approved allowlisted system_control action once via Electron's private NativeBridgeServer
       if (
         pending &&
@@ -887,6 +986,9 @@ function registerIpcHandlers(): void {
     if (typeof goal !== 'string' || !goal.trim()) {
       return { ok: false, error: 'INVALID_GOAL' };
     }
+    if (activeOrchestrator) {
+      return { ok: false, error: 'A Swarm run is already active or shutting down.' };
+    }
     const started = swarmBroker.startRun(goal);
     if (!started.ok || !started.runId) return started;
     const runId = started.runId;
@@ -895,16 +997,17 @@ function registerIpcHandlers(): void {
     const { SwarmOrchestrator, SwarmMemoryBridge } = loadSwarmRuntime();
     const okBridge = await ensureNativeBridgeStarted();
     if (!okBridge) {
-      swarmBroker.finishRun('FAILED');
+      swarmBroker.finishRun('FAILED', runId);
       return { ok: false, runId, error: 'NATIVE_BRIDGE_START_FAILED' };
     }
 
     const memoryBridge = backendAuth.getStatus().authenticated
       ? new SwarmMemoryBridge({
           baseUrl: 'http://127.0.0.1:8000',
+          isAuthenticated: true,
           limit: 5,
           maxTextLength: 300,
-          timeoutMs: 2000,
+          timeoutMs: 10_000,
           // Delegate through BackendAuthManager so 401 single-flight refresh & 403 non-refresh stay centralized
           fetchFn: (url: string | URL | Request, init?: RequestInit) => {
             const parsed = new URL(typeof url === 'string' ? url : url.toString());
@@ -947,7 +1050,10 @@ function registerIpcHandlers(): void {
       {
         approvalTimeoutMs: 60_000,
         maxTaskRetries: 2,
+        useLocalLlmPlanner: true,
+        allowDeterministicFallback: true,
         memoryBridge,
+        persistVerifiedOutcomes: Boolean(memoryBridge),
         onTraceEvent: (tr) => {
           pushTraceToRenderer({
             sequence: tr.sequence,
@@ -1088,7 +1194,10 @@ function registerIpcHandlers(): void {
           failureReason: finalStatus === 'FAILED' ? res.summary : undefined,
         });
 
-        swarmBroker.finishRun(res.status === 'COMPLETED' ? 'COMPLETED' : 'FAILED');
+        swarmBroker.finishRun(
+          res.status === 'COMPLETED' ? 'COMPLETED' : res.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED',
+          runId
+        );
       })
       .catch(() => {
         emitCompanionState('error', 'Swarm execution failed');
@@ -1106,11 +1215,13 @@ function registerIpcHandlers(): void {
           totalTasks: 0,
           failureReason: 'MAIN_PROCESS_EXCEPTION',
         });
-        swarmBroker.finishRun('FAILED');
+        swarmBroker.finishRun('FAILED', runId);
       })
       .finally(() => {
         approvedTasks.clear();
-        activeOrchestrator = null;
+        if (activeOrchestrator === orchestrator) {
+          activeOrchestrator = null;
+        }
       });
 
     return { ok: true, runId };

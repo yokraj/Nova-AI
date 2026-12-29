@@ -4,12 +4,15 @@ Implements MemorySearch providing text search, workspace search, project search,
 user search, tag search, relationship search, recency search, and importance search.
 """
 
-from typing import Any, Dict, List, Optional
+import asyncio
+from typing import Any, Dict, List, Optional, Tuple
 import structlog
 
 from app.memory.repository import MemoryRepository
 from app.memory.schemas import MemoryEntryResponse
 from app.memory.memory_scoring import MemoryScoringEngine
+from app.vector_memory.embedding_models import OllamaNeuralEmbeddingProvider
+from app.vector_memory.sqlite_vector_store import PersistentSQLiteVectorStore
 
 logger = structlog.get_logger(__name__)
 
@@ -21,20 +24,127 @@ class MemorySearch:
         self,
         repository: MemoryRepository,
         scoring_engine: Optional[MemoryScoringEngine] = None,
+        vector_store: Optional[PersistentSQLiteVectorStore] = None,
+        embedding_provider: Optional[OllamaNeuralEmbeddingProvider] = None,
     ) -> None:
         self.repository = repository
         self.scoring_engine = scoring_engine or MemoryScoringEngine()
+        self.vector_store = vector_store
+        self.embedding_provider = embedding_provider
         logger.info("memory_search_initialized")
 
-    async def search_text(self, query: str, workspace: Optional[str] = None, limit: int = 20) -> List[MemoryEntryResponse]:
-        """Searches memory entries by text query in title, content, or summary."""
-        entries = await self.repository.search_entries(query=query, workspace=workspace, limit=limit)
+    async def search_text(
+        self,
+        query: str,
+        workspace: Optional[str] = None,
+        user_id: Optional[str] = None,
+        limit: int = 20,
+    ) -> List[MemoryEntryResponse]:
+        """Searches memory entries by text query in title, content, or summary (owner-scoped)."""
+        entries = await self.repository.search_entries(
+            query=query, workspace=workspace, user_id=user_id, limit=limit
+        )
         return [self._to_response(e, query_text=query) for e in entries]
 
-    async def search_semantic(self, concept_query: str, limit: int = 20) -> List[MemoryEntryResponse]:
-        """Performs concept-level semantic search across memory index."""
-        # Simulated semantic text fallback
-        return await self.search_text(query=concept_query, limit=limit)
+    async def search_semantic_with_metadata(
+        self,
+        concept_query: str,
+        user_id: str,
+        workspace: Optional[str] = None,
+        project: Optional[str] = None,
+        limit: int = 20,
+        min_similarity: float = 0.25,
+    ) -> Dict[str, Any]:
+        """Performs real persistent vector + keyword hybrid semantic search strictly scoped to user_id."""
+        if not concept_query or not concept_query.strip() or not user_id:
+            return {"mode": "keyword_fallback", "fallback_used": True, "reason": "EMPTY_QUERY_OR_USER", "results": []}
+
+        store = self.vector_store
+        provider = self.embedding_provider
+        if store is None or provider is None:
+            fallback_items = await self.search_text(
+                query=concept_query, workspace=workspace, user_id=user_id, limit=limit
+            )
+            return {
+                "mode": "keyword_fallback",
+                "fallback_used": True,
+                "reason": "VECTOR_STORE_OR_EMBEDDING_PROVIDER_NOT_CONFIGURED",
+                "results": fallback_items,
+            }
+
+        try:
+            query_vec = await provider.generate_vector(concept_query)
+            vec_hits = await asyncio.to_thread(
+                store.search,
+                query_vec,
+                user_id,
+                provider.model_name,
+                limit * 2,
+                min_similarity,
+                workspace,
+                project,
+                False,
+            )
+        except Exception as exc:
+            logger.warning("semantic_search_falling_back_to_keyword", error=str(exc))
+            fallback_items = await self.search_text(
+                query=concept_query, workspace=workspace, user_id=user_id, limit=limit
+            )
+            return {
+                "mode": "keyword_fallback",
+                "fallback_used": True,
+                "reason": f"EMBEDDING_UNAVAILABLE: {type(exc).__name__}",
+                "results": fallback_items,
+            }
+
+        kw_entries = await self.repository.search_entries(
+            query=concept_query, workspace=workspace, project=project, user_id=user_id, limit=limit * 2
+        )
+        kw_ids = {e.id for e in kw_entries}
+        sim_by_id = {h["memory_id"]: float(h["similarity_score"]) for h in vec_hits}
+
+        candidate_ids = sorted(set(sim_by_id.keys()) | kw_ids)
+        ranked: List[Tuple[float, str, MemoryEntryResponse]] = []
+
+        for mid in candidate_ids:
+            entry = await self.repository.get_entry_by_id(mid, user_id=user_id)
+            if not entry or entry.is_archived:
+                continue
+            sem_score = sim_by_id.get(mid, 0.0)
+            kw_score = 1.0 if mid in kw_ids else 0.0
+            hybrid_score = round((0.75 * sem_score) + (0.25 * kw_score), 6)
+            resp = self._to_response(entry, query_text=concept_query)
+            resp.calculated_score = hybrid_score
+            ranked.append((hybrid_score, mid, resp))
+
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        return {
+            "mode": "hybrid_semantic",
+            "fallback_used": False,
+            "model_name": provider.model_name,
+            "dimensions": provider.dimension,
+            "results": [item[2] for item in ranked[:limit]],
+        }
+
+    async def search_semantic(
+        self,
+        concept_query: str,
+        user_id: Optional[str] = None,
+        workspace: Optional[str] = None,
+        limit: int = 20,
+        min_similarity: float = 0.25,
+    ) -> List[MemoryEntryResponse]:
+        """Performs real semantic search (honest keyword fallback if embeddings are unavailable)."""
+        if not user_id:
+            return []
+        out = await self.search_semantic_with_metadata(
+            concept_query=concept_query,
+            user_id=user_id,
+            workspace=workspace,
+            limit=limit,
+            min_similarity=min_similarity,
+        )
+        return out["results"]
 
     async def search_workspace(self, workspace: str, limit: int = 20) -> List[MemoryEntryResponse]:
         """Filters memories by workspace partition."""

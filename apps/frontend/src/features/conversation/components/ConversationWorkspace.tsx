@@ -1,6 +1,5 @@
 import React from 'react';
 import { useConversation } from '../hooks/useConversation';
-import ConversationHeader from './ConversationHeader';
 import ConversationThread from './ConversationThread';
 import ConversationComposer from './ConversationComposer';
 import ConversationHistoryDrawer from './ConversationHistoryDrawer';
@@ -25,35 +24,32 @@ export const ConversationWorkspace: React.FC = () => {
   } = useConversation();
 
   return (
-    <div className="flex flex-col h-[calc(100vh-5rem)] max-w-5xl mx-auto relative bg-slate-950/60 rounded-3xl border border-slate-900 overflow-hidden shadow-2xl">
-      {/* 1. Header Bar */}
-      <ConversationHeader
-        title={activeConversation ? activeConversation.title : 'New Conversation'}
-        onNewChat={createNewConversation}
-        onToggleHistory={() => setIsHistoryOpen(true)}
-      />
-
-      {/* 2. Scrollable Thread Area */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 scrollbar-thin scrollbar-thumb-slate-800">
-        <ConversationThread
-          messages={activeConversation ? activeConversation.messages : []}
-          onSelectPrompt={(p) => handleSendMessage(p)}
-          onRegenerateMessage={(msgId) => handleRegenerate(msgId)}
-          onApproveAction={(msgId, appId) => handleApproveAction(msgId, appId)}
-          onRejectAction={(msgId, appId) => handleRejectAction(msgId, appId)}
-        />
+    <div className="flex flex-col h-full w-full bg-[#212121] relative overflow-hidden">
+      {/* Scrollable Centered Thread */}
+      <div className="flex-1 overflow-y-auto px-4 sm:px-6 pt-4 pb-6">
+        <div className="w-full max-w-3xl mx-auto">
+          <ConversationThread
+            messages={activeConversation ? activeConversation.messages : []}
+            onSelectPrompt={(p) => handleSendMessage(p)}
+            onRegenerateMessage={(msgId) => handleRegenerate(msgId)}
+            onApproveAction={(msgId, appId) => handleApproveAction(msgId, appId)}
+            onRejectAction={(msgId, appId) => handleRejectAction(msgId, appId)}
+          />
+        </div>
       </div>
 
-      {/* 3. Sticky Bottom Composer */}
-      <div className="p-4 bg-gradient-to-t from-slate-950 via-slate-950/90 to-transparent">
-        <ConversationComposer
-          onSendMessage={(p, atts) => handleSendMessage(p, atts)}
-          isStreaming={isStreaming}
-          onStopStreaming={handleStopStreaming}
-        />
+      {/* Fixed Bottom Centered Composer */}
+      <div className="px-4 sm:px-6 pb-4 pt-2 bg-gradient-to-t from-[#212121] via-[#212121] to-transparent shrink-0">
+        <div className="w-full max-w-3xl mx-auto">
+          <ConversationComposer
+            onSendMessage={(p, atts) => handleSendMessage(p, atts)}
+            isStreaming={isStreaming}
+            onStopStreaming={handleStopStreaming}
+          />
+        </div>
       </div>
 
-      {/* 4. Slide-Over History Drawer */}
+      {/* Slide-Over History Drawer (retained for quick rename/delete management) */}
       <ConversationHistoryDrawer
         isOpen={isHistoryOpen}
         onClose={() => setIsHistoryOpen(false)}

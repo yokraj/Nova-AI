@@ -24,6 +24,8 @@ export interface SwarmPlanOutcome {
   executionWaves?: string[][];
   fallbackReason?: string;
   error?: string;
+  attempts?: number;
+  validationErrors?: string[];
   timings?: SwarmLlmTimings;
 }
 
@@ -41,8 +43,26 @@ export interface SwarmLlmPlannerOptions {
   fetchFn?: typeof fetch;
 }
 
+const EXPLICIT_FILENAME_RE = /\b[a-zA-Z0-9._-]+\.(?:txt|md|json|yaml|yml|csv|log|ts|tsx|js|py|html|xml)\b/i;
+const WINDOWS_ABS_PATH_RE = /[a-zA-Z]:\\[^\s"']+/;
+const EXPLICIT_CONTENT_RE = /\b(?:write\s+exactly|exact\s+content|containing)\s*:/i;
+
+/**
+ * Returns true when a goal requests a specific filename, absolute path, or exact content
+ * that a generic deterministic README template must NEVER silently substitute.
+ */
+export function isExplicitFileTargetGoal(goal: string): boolean {
+  const text = (goal || '').trim();
+  if (!text) return false;
+  return (
+    EXPLICIT_FILENAME_RE.test(text) ||
+    WINDOWS_ABS_PATH_RE.test(text) ||
+    EXPLICIT_CONTENT_RE.test(text)
+  );
+}
+
 const MAX_GOAL_LENGTH = 1000;
-const DEFAULT_MAX_TOKENS = 1024;
+const DEFAULT_MAX_TOKENS = 384;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_KEEP_ALIVE = '5m';
 const DEFAULT_MAX_ATTEMPTS = 2; // Initial attempt + 1 bounded repair retry
@@ -50,40 +70,62 @@ const DEFAULT_MAX_ATTEMPTS = 2; // Initial attempt + 1 bounded repair retry
 export class SwarmLlmPlanner {
   private decomposer = new SwarmTaskDecomposer();
 
-  buildSystemPrompt(agents: SwarmAgent[]): string {
-    const rosterLines = agents
-      .map((a) => {
-        const supportedTools = a.tools.filter((t) =>
+  private getPlannerCapableAgents(agents: SwarmAgent[]): SwarmAgent[] {
+    return agents.filter((a) =>
+      a.tools.some(
+        (t) =>
+          t !== 'filesystem.create_file' &&
           Object.prototype.hasOwnProperty.call(SWARM_TOOL_RISK_POLICY, t)
+      )
+    );
+  }
+
+  private formatAllowedAgentToolMatrix(agents: SwarmAgent[]): string {
+    return agents
+      .map((a) => {
+        const supportedTools = a.tools.filter(
+          (t) =>
+            t !== 'filesystem.create_file' &&
+            Object.prototype.hasOwnProperty.call(SWARM_TOOL_RISK_POLICY, t)
         );
-        const toolLabel = supportedTools.length > 0 ? supportedTools.join(', ') : 'none';
-        return `- ${a.agentId} (${a.name}, domain: ${a.domain}, available: ${a.isAvailable}, swarmTools: [${toolLabel}])`;
+        return `${a.agentId}:[${supportedTools.join(',')}]`;
+      })
+      .join('; ');
+  }
+
+  buildSystemPrompt(agents: SwarmAgent[]): string {
+    const capableAgents = this.getPlannerCapableAgents(agents).filter((a) => a.isAvailable);
+    const rosterLines = capableAgents
+      .map((a) => {
+        const supportedTools = a.tools.filter(
+          (t) =>
+            t !== 'filesystem.create_file' &&
+            Object.prototype.hasOwnProperty.call(SWARM_TOOL_RISK_POLICY, t)
+        );
+        return `- ${a.agentId} (${a.name}, domain: ${a.domain}, swarmTools: [${supportedTools.join(', ')}])`;
       })
       .join('\n');
 
     return [
       'You are Nova AI Swarm Task Planner.',
-      'Return ONLY a single JSON object with a "tasks" array. No markdown, no explanations.',
-      'Available agents (use exact agentId in assignedAgentId; prefer agents whose swarmTools include the task tool):',
+      'Return ONLY compact single-line JSON with a "tasks" array. No markdown fences, no pretty-printing, no explanations.',
+      'Available agents (use exact agentId; swarmTools MUST include the task toolName):',
       rosterLines,
-      'Allowed tools and exact JSON schemas (do NOT use any other tool):',
-      '- "system.get_info": {}',
-      '- "system.process_list": {}',
-      '- "filesystem.read_file": {"path": "<non-empty relative path>"}',
-      '- "filesystem.create_directory": {"path": "<non-empty relative path>"}',
-      '- "filesystem.create_file": {"path": "<non-empty relative path>"}',
-      '- "filesystem.write_file": {"path": "<non-empty relative path>", "content": "<string>"}',
-      'Each task object must contain:',
-      '{"taskId": "t1", "title": "...", "description": "...", "assignedAgentId": "<agentId>", "toolName": "<allowed tool>", "toolArguments": {...}, "dependencies": []}',
+      'Allowed tools (exact schemas; use relative paths like "data/swarm_workspace/example.txt", NEVER absolute paths like "C:\\..." or "/..."):',
+      '- "system.get_info":{}',
+      '- "system.process_list":{}',
+      '- "filesystem.read_file":{"path":"data/swarm_workspace/example.txt"}',
+      '- "filesystem.create_directory":{"path":"data/swarm_workspace"}',
+      '- "filesystem.write_file":{"path":"data/swarm_workspace/example.txt","content":"<exact text>"}',
+      'Task format: {"taskId":"t1","title":"<3-6 words>","description":"<concise action>","assignedAgentId":"<agentId>","toolName":"<tool>","toolArguments":{...},"dependencies":[]}',
       'Rules:',
-      '- Decompose complex goals into small, actionable tasks.',
-      '- Leave dependencies as [] for independent tasks so they can run in parallel.',
-      '- Include upstream taskIds in dependencies ONLY when a task truly requires that upstream output.',
-      '- Every task MUST be assigned to an available agent (available: true) whose swarmTools list explicitly includes that task toolName.',
+      '- Use "filesystem.write_file" to create AND write a file in one step. Do NOT use "filesystem.create_file" or invent any tool (e.g. no verify_file).',
+      '- Keep titles 3-6 words and descriptions short; NEVER repeat the full goal.',
+      '- Preserve the exact requested filename, relative path, and exact content verbatim. Never substitute README.txt.',
+      '- Use dependencies:[] for independent tasks; depend only on true upstream taskIds (acyclic DAG, max 20 tasks, max 10 deps/task).',
+      '- Every task MUST use an available agent whose swarmTools includes toolName.',
       '- Never invent shell commands, unsupported tools, permissions, riskLevel, or approval flags.',
-      '- If the goal is vague, impossible, requires tools outside the allowed list, or has no available capable agent, return {"tasks": [], "error": "UNSUPPORTED_GOAL"}.',
-      '- Maximum 20 tasks, maximum 10 dependencies per task.',
-      '- Dependencies must form an acyclic DAG referencing existing taskId values.',
+      '- If vague, impossible, or unsupported, return {"tasks":[],"error":"UNSUPPORTED_GOAL"}.',
     ].join('\n');
   }
 
@@ -143,6 +185,17 @@ export class SwarmLlmPlanner {
     const fetchImpl = options.fetchFn ?? fetch;
 
     const fallbackOrFail = (reason: string): SwarmPlanOutcome => {
+      if (isExplicitFileTargetGoal(goal)) {
+        return {
+          ok: false,
+          planningMode: 'FAILED',
+          modelUsed: model,
+          tasks: [],
+          dependencies: [],
+          fallbackReason: reason,
+          error: `EXPLICIT_GOAL_FALLBACK_BLOCKED: ${reason}`,
+        };
+      }
       if (!allowFallback) {
         return {
           ok: false,
@@ -194,12 +247,17 @@ export class SwarmLlmPlanner {
       return fallbackOrFail('OLLAMA_UNAVAILABLE');
     }
 
-    const systemPrompt = this.buildSystemPrompt(agents);
-    const allowedAgentIds = agents.map((a) => a.agentId);
+    const plannerAgents = this.getPlannerCapableAgents(agents);
+    const systemPrompt = this.buildSystemPrompt(plannerAgents);
+    const allowedAgentIds = plannerAgents.map((a) => a.agentId);
+    const allowedMatrix = this.formatAllowedAgentToolMatrix(plannerAgents);
     let lastError = 'LLM_PLANNING_FAILED';
+    let lastValidationErrors: string[] = [];
     let correctionHint = '';
+    let attemptsUsed = 0;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      attemptsUsed = attempt;
       if (options.signal?.aborted) {
         return {
           ok: false,
@@ -228,7 +286,7 @@ export class SwarmLlmPlanner {
             : '';
 
         const userContent = correctionHint
-          ? `Goal: ${boundedGoal}${memoryBlock}\nPrevious plan was rejected (${correctionHint}). Return a corrected valid JSON plan.`
+          ? `Goal: ${boundedGoal}${memoryBlock}\nPrevious plan was rejected (${correctionHint}). Allowed agent/tool matrix: ${allowedMatrix}. Do NOT invent tools or use filesystem.create_file; use filesystem.write_file to create+write files and preserve exact requested path/content. Return compact valid JSON.`
           : `Goal: ${boundedGoal}${memoryBlock}`;
 
         const res = await fetchImpl(`${nativeBaseUrl}/api/chat`, {
@@ -261,6 +319,11 @@ export class SwarmLlmPlanner {
         }
 
         const data: any = await res.json();
+        if (data?.done_reason === 'length') {
+          lastError = 'TRUNCATED_LLM_RESPONSE';
+          correctionHint = 'output truncated; emit shorter compact single-line JSON with concise titles/descriptions';
+          continue;
+        }
         const rawText: string =
           typeof data?.message?.content === 'string'
             ? data.message.content
@@ -313,13 +376,14 @@ export class SwarmLlmPlanner {
 
         // Strict V1.2.1/V1.3.2.1 validation on the raw parsed plan object BEFORE trusting any field
         const preValidation = validateSwarmPlan(parsed, allowedAgentIds, {
-          agents,
+          agents: plannerAgents,
           enforceAgentCapabilities: true,
         });
         if (!preValidation.valid) {
-          const summary = preValidation.errors
-            .map((e) => `${e.code}${e.taskId ? `(${e.taskId})` : ''}`)
-            .join(', ');
+          lastValidationErrors = preValidation.errors.map(
+            (e) => `${e.code}${e.taskId ? `(${e.taskId})` : ''}`
+          );
+          const summary = lastValidationErrors.join(', ');
           const detailedHint = preValidation.errors
             .map((e) => `${e.code}${e.taskId ? `(${e.taskId})` : ''}: ${e.message}`)
             .join('; ');
@@ -328,7 +392,7 @@ export class SwarmLlmPlanner {
           continue;
         }
 
-        const normalized = this.normalizeRawTasks(parsed, agents);
+        const normalized = this.normalizeRawTasks(parsed, plannerAgents);
         return {
           ok: true,
           planningMode: 'LLM',
@@ -337,6 +401,7 @@ export class SwarmLlmPlanner {
           dependencies: normalized.dependencies,
           topologicalOrder: preValidation.topologicalOrder,
           executionWaves: preValidation.executionWaves,
+          attempts: attemptsUsed,
           timings,
         };
       } catch (err: any) {
@@ -359,6 +424,11 @@ export class SwarmLlmPlanner {
       }
     }
 
-    return fallbackOrFail(lastError);
+    const finalRes = fallbackOrFail(lastError);
+    return {
+      ...finalRes,
+      attempts: attemptsUsed,
+      ...(lastValidationErrors.length > 0 ? { validationErrors: lastValidationErrors } : {}),
+    };
   }
 }
