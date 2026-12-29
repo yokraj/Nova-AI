@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Laptop, Terminal } from 'lucide-react';
+import { AlertTriangle, Laptop, Terminal } from 'lucide-react';
 import { MOCK_DEVICES } from '../mock/mockDeviceData';
 import { MockDeviceEngine } from '../mock/mockDeviceEngine';
 import { DeviceItem } from '../types/device';
@@ -46,6 +46,19 @@ export const DeviceControlWorkspace: React.FC = () => {
 
   return (
     <div className="space-y-6 pb-12">
+      {/* Explicit Mock / Demo Honesty Banner */}
+      <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/40 text-amber-200 flex items-start space-x-3 text-xs">
+        <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+        <div className="space-y-1">
+          <div className="font-mono font-bold uppercase tracking-wider text-amber-300">
+            Simulated Preview (Mock Device Mesh)
+          </div>
+          <p className="text-amber-100/90 leading-relaxed">
+            This device roster and command preview use simulated placeholder data (<code>MOCK_DEVICES</code> / <code>MockDeviceEngine</code>) and do not execute real OS, phone, or smart-home actions. For real approval-gated Windows telemetry (<code>GET_SYSTEM_INFO</code>, <code>LIST_PROCESSES</code>, <code>GET_ACTIVE_WINDOW</code>), use Nova Chat or Swarm.
+          </p>
+        </div>
+      </div>
+
       {/* Header Stat Panel */}
       <div className="p-6 rounded-3xl bg-slate-900/90 border border-cyan-500/30 flex flex-col md:flex-row items-center justify-between gap-4 shadow-2xl">
         <div className="flex items-center space-x-3">
@@ -61,11 +74,11 @@ export const DeviceControlWorkspace: React.FC = () => {
         </div>
 
         <div className="flex items-center space-x-2 font-mono text-xs">
-          <div className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-300">
-            <span className="text-emerald-400 font-bold">3</span> Online
+          <div className="px-3 py-1.5 rounded-xl bg-amber-950/50 border border-amber-500/30 text-amber-300">
+            <span className="font-bold">3</span> Simulated Online
           </div>
-          <div className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-300">
-            <span className="text-slate-500 font-bold">1</span> Offline
+          <div className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-400">
+            <span className="font-bold">1</span> Simulated Offline
           </div>
         </div>
       </div>

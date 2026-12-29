@@ -215,8 +215,20 @@ def register_request_dependencies(session: AsyncSession) -> None:
     from app.identity.services.security_facade import SecurityService
     from app.identity.services.interfaces import IPasswordHasher, ITokenService
 
+    from app.identity.infrastructure.security import (
+        JWT_SECRET_KEY,
+        JWT_ALGORITHM,
+        ACCESS_TOKEN_EXPIRE_MINUTES,
+        REFRESH_TOKEN_EXPIRE_DAYS,
+    )
+
     hasher = PasswordHasher()
-    jwt_service = JwtService()
+    jwt_service = JwtService(
+        secret_key=JWT_SECRET_KEY,
+        algorithm=JWT_ALGORITHM,
+        access_token_expire_minutes=ACCESS_TOKEN_EXPIRE_MINUTES,
+        refresh_token_expire_days=REFRESH_TOKEN_EXPIRE_DAYS,
+    )
     security_service = SecurityService(hasher, jwt_service, token_repo)
 
     container.register(PasswordHasher, SingletonProvider(lambda: hasher))

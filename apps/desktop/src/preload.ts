@@ -77,6 +77,42 @@ contextBridge.exposeInMainWorld('novaDesktop', {
   getSwarmState: (): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('nova:swarm:get-state'),
 
+  listSwarmHistory: (options?: { limit?: number; status?: string }): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('nova:swarm:list-history', options),
+
+  getSwarmHistoryRun: (runId: string): Promise<Record<string, unknown>> => {
+    if (typeof runId !== 'string') {
+      return Promise.resolve({ ok: false, error: 'INVALID_RUN_ID' });
+    }
+    return ipcRenderer.invoke('nova:swarm:get-history-run', runId);
+  },
+
+  assessSwarmRecovery: (runId: string): Promise<Record<string, unknown>> => {
+    if (typeof runId !== 'string') {
+      return Promise.resolve({ ok: false, error: 'INVALID_RUN_ID' });
+    }
+    return ipcRenderer.invoke('nova:swarm:assess-recovery', runId);
+  },
+
+  listSwarmRecoveryClaims: (options?: {
+    unresolvedOnly?: boolean;
+    staleThresholdMs?: number;
+  }): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('nova:swarm:list-recovery-claims', options),
+
+  reconcileSwarmClaim: (payload: {
+    runId: string;
+    taskId: string;
+    claimId: string;
+    expectedStatus: string;
+    expectedUpdatedAt: string;
+    outcome: 'CONFIRMED_COMPLETED' | 'CONFIRMED_NOT_EXECUTED' | 'OUTCOME_UNKNOWN';
+    reason: string;
+    evidenceRef: string;
+    confirmed: boolean;
+  }): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('nova:swarm:reconcile-claim', payload),
+
   onSwarmEvent: (callback: (event: Record<string, unknown>) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: Record<string, unknown>) => {
       callback(payload);
@@ -150,6 +186,102 @@ contextBridge.exposeInMainWorld('novaDesktop', {
     status: { authenticated: boolean; usernameOrEmail?: string };
     error?: string;
   }> => ipcRenderer.invoke('nova:auth:logout'),
+
+  inferenceChat: (payload: {
+    prompt: string;
+    model?: string;
+    messages?: Array<{ role: string; content: string }>;
+    conversationId?: string;
+    approvalToken?: string;
+  }): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+  }> => {
+    if (!payload || typeof payload.prompt !== 'string' || !payload.prompt.trim()) {
+      return Promise.resolve({ ok: false, status: 400, error: 'INVALID_PROMPT' });
+    }
+    const safePayload = {
+      prompt: payload.prompt,
+      model: typeof payload.model === 'string' ? payload.model : undefined,
+      messages: Array.isArray(payload.messages)
+        ? payload.messages
+            .filter(
+              (m): m is { role: string; content: string } =>
+                Boolean(m) && typeof m.role === 'string' && typeof m.content === 'string'
+            )
+            .map((m) => ({ role: m.role, content: m.content }))
+        : undefined,
+      conversationId: typeof payload.conversationId === 'string' ? payload.conversationId : undefined,
+      approvalToken: typeof payload.approvalToken === 'string' ? payload.approvalToken : undefined,
+    };
+    return ipcRenderer.invoke('nova:inference:chat', safePayload).catch((err: unknown) => {
+      const rawMsg = err instanceof Error ? err.message : '';
+      const code = rawMsg.includes('No handler registered')
+        ? 'IPC_HANDLER_MISSING'
+        : 'IPC_INVOKE_FAILED';
+      return { ok: false, status: 500, error: code };
+    });
+  },
+
+  listWindowsApps: (options?: { forceRefresh?: boolean }): Promise<{
+    ok: boolean;
+    installedApps: Array<{
+      id: string;
+      name: string;
+      executablePath?: string;
+      publisher?: string;
+      source: string;
+      isSystem?: boolean;
+    }>;
+    partial?: boolean;
+    failedHives?: string[];
+    completedHives?: string[];
+    runningProcesses: Array<{ name: string; pid: number }>;
+    error?: string;
+  }> => ipcRenderer.invoke('nova:apps:list', options),
+
+  launchWindowsApp: (payload: {
+    appName: string;
+    approved: boolean;
+  }): Promise<{
+    ok: boolean;
+    processId?: number;
+    targetPath?: string;
+    message?: string;
+    error?: string;
+  }> => {
+    if (!payload || typeof payload.appName !== 'string' || !payload.appName.trim()) {
+      return Promise.resolve({ ok: false, error: 'INVALID_APP_NAME' });
+    }
+    // Never forward renderer-supplied executable paths to main process
+    return ipcRenderer.invoke('nova:apps:launch', {
+      appName: payload.appName.trim(),
+      approved: payload.approved === true,
+    });
+  },
+
+  respondInferenceApproval: (
+    approvalId: string,
+    decision: 'approve' | 'reject'
+  ): Promise<{
+    ok: boolean;
+    decision?: 'approve' | 'reject';
+    nativeResult?: {
+      status?: string;
+      message?: string;
+      resultData?: Record<string, unknown>;
+      errorReason?: string;
+      durationSeconds?: number;
+    };
+    error?: string;
+  }> => {
+    if (typeof approvalId !== 'string' || !approvalId.trim()) {
+      return Promise.resolve({ ok: false, error: 'INVALID_APPROVAL_ID' });
+    }
+    return ipcRenderer.invoke('nova:inference:approval', { approvalId, decision });
+  },
 
   toggleCompanionPetWindow: (): Promise<{ ok: boolean; visible: boolean }> =>
     ipcRenderer.invoke('nova:companion:toggle-pet'),

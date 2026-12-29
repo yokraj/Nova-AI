@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { CheckCircle2, Eye, EyeOff, Loader2, LogOut, ShieldCheck } from 'lucide-react';
 import redPandaImg from '@/assets/red-panda-core.jpg';
 
@@ -22,11 +22,14 @@ const ERROR_MESSAGES: Record<string, string> = {
 
 export const AuthPage: React.FC = () => {
   const navigate = useNavigate();
+  const location = useLocation();
+  const navAuthError =
+    (location.state as { authError?: string } | null)?.authError || null;
   const [tab, setTab] = useState<AuthTab>('signin');
   const [status, setStatus] = useState<AuthStatus>({ authenticated: false });
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(navAuthError);
   const [notice, setNotice] = useState<string | null>(null);
 
   // Sign-in fields (kept in React state only during entry; never persisted)

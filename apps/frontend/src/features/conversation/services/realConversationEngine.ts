@@ -72,11 +72,162 @@ export async function executeRealStreamingResponse(
   history?: Array<{ role: string; content: string }>,
   conversationId?: string
 ): Promise<void> {
+  let hasCompleted = false;
+  const emitUpdate = (payload: StreamUpdatePayload) => {
+    if (hasCompleted) return;
+    if (payload.isComplete) hasCompleted = true;
+    onUpdate(payload);
+  };
+
   // Stage 1: Understanding & Reasoning
-  onUpdate({
+  emitUpdate({
     thinkingStage: 'UNDERSTANDING',
     streamingContent: 'Analyzing prompt intent...',
   });
+
+  // 0. Primary Strategy in Electron Desktop: Secure Main-Process Authenticated IPC Bridge
+  // JWTs never enter renderer localStorage/sessionStorage. No silent fallback to tool-less Ollama.
+  if (typeof window !== 'undefined' && typeof window.novaDesktop?.inferenceChat === 'function') {
+    if (abortSignal?.aborted) return;
+    emitUpdate({
+      thinkingStage: 'EXECUTING',
+      streamingContent: 'Running local model...',
+    });
+    try {
+      const safeHistory =
+        history && history.length > 0
+          ? history
+              .filter((m) => m && typeof m.role === 'string' && typeof m.content === 'string')
+              .map((m) => ({ role: m.role, content: m.content }))
+          : undefined;
+      const ipcRes = await window.novaDesktop.inferenceChat({
+        prompt,
+        model: 'qwen3:8b',
+        messages: safeHistory && safeHistory.length > 0 ? safeHistory : undefined,
+        conversationId,
+      });
+      if (abortSignal?.aborted) return;
+      if (!ipcRes || typeof ipcRes !== 'object') {
+        throw new Error('IPC_MALFORMED_RESPONSE');
+      }
+      if (ipcRes.ok && ipcRes.data) {
+        const data = ipcRes.data as Record<string, any>;
+        const pendingCall = Array.isArray(data?.tool_calls)
+          ? data.tool_calls.find((tc: any) => tc?.requires_approval && tc?.approval_id)
+          : null;
+        if (data?.verification?.execution_status === 'NEEDS_APPROVAL' && pendingCall?.approval_id) {
+          const toolName = String(pendingCall.tool_name || 'system_control');
+          const toolAction = String(pendingCall.arguments?.action || 'action');
+          const title = `Execute ${toolName} (${toolAction}) on this Windows machine?`;
+          emitUpdate({
+            isComplete: true,
+            thinkingStage: undefined,
+            streamingContent: '',
+            blocks: [
+              {
+                id: `b-appr-${pendingCall.approval_id}`,
+                type: 'approval',
+                approvalData: {
+                  id: String(pendingCall.approval_id),
+                  title,
+                  actionType: `${toolName}:${toolAction}`,
+                  riskLevel: toolAction === 'CLIPBOARD_SET' ? 'HIGH' : 'MEDIUM',
+                  status: 'pending',
+                  toolName,
+                  toolAction,
+                  toolParameters:
+                    pendingCall.arguments?.parameters && typeof pendingCall.arguments.parameters === 'object'
+                      ? pendingCall.arguments.parameters
+                      : undefined,
+                },
+              },
+            ],
+          });
+          return;
+        }
+        const content = typeof data.content === 'string' ? data.content : '';
+        if (content) {
+          emitUpdate({
+            isComplete: true,
+            thinkingStage: undefined,
+            streamingContent: content,
+            blocks: parseBlocksFromText(content),
+          });
+          return;
+        }
+        emitUpdate({
+          isComplete: true,
+          thinkingStage: undefined,
+          streamingContent: 'Backend returned an empty response. No fabricated result was generated.',
+          blocks: [
+            {
+              id: `b-err-${Date.now()}`,
+              type: 'markdown',
+              content: '**Error**: Backend returned an empty response. No simulated tool output was generated.',
+            },
+          ],
+        });
+        return;
+      }
+
+      const reason = ipcRes.error || `HTTP_${ipcRes.status ?? 'ERROR'}`;
+      const friendly =
+        reason === 'AUTH_REQUIRED'
+          ? 'Your session is not authenticated. Please sign in to run Nova Chat and Windows system tools.'
+          : reason === 'PERMISSION_DENIED'
+            ? 'Your account does not have permission to execute this inference request.'
+            : reason === 'BACKEND_TIMEOUT'
+              ? 'Local Nova backend timed out waiting for the model/tool response. Please retry.'
+              : reason === 'BACKEND_UNAVAILABLE'
+                ? 'Local Nova backend (http://127.0.0.1:8000) is offline. Start FastAPI to use authenticated Chat and tools.'
+                : reason === 'IPC_HANDLER_MISSING'
+                  ? 'Desktop main-process chat bridge is out of date. Please restart Nova Desktop so the updated build loads.'
+                  : reason === 'IPC_INVOKE_FAILED'
+                    ? 'Desktop IPC bridge call failed before reaching the backend. Please restart Nova Desktop.'
+                    : `Backend inference failed (${reason}).`;
+      emitUpdate({
+        isComplete: true,
+        thinkingStage: undefined,
+        streamingContent: friendly,
+        blocks: [
+          {
+            id: `b-err-${Date.now()}`,
+            type: 'markdown',
+            content: `**Error**: ${friendly}\n\nNova did not fall back to unverified direct model output.`,
+          },
+        ],
+      });
+      return;
+    } catch (err) {
+      const safeCode =
+        err instanceof Error && err.message.startsWith('IPC_')
+          ? err.message
+          : err instanceof Error && err.message.includes('No handler registered')
+            ? 'IPC_HANDLER_MISSING'
+            : err instanceof Error
+              ? err.name
+              : 'UNKNOWN_ERROR';
+      // Safe redacted log only: never log JWTs, passwords, or prompt contents
+      console.error('[chat-bridge] inferenceChat threw', { code: safeCode });
+      const msg =
+        safeCode === 'IPC_HANDLER_MISSING'
+          ? 'Desktop main-process chat bridge handler is missing. Please restart Nova Desktop.'
+          : `Desktop authentication bridge failed (${safeCode}). Please retry or sign in again.`;
+      emitUpdate({
+        isComplete: true,
+        thinkingStage: undefined,
+        streamingContent: msg,
+        blocks: [
+          {
+            id: `b-err-${Date.now()}`,
+            type: 'markdown',
+            content: `**Error**: ${msg} No unverified response was generated.`,
+          },
+        ],
+      });
+      return;
+    }
+  }
 
   const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
   const headers: Record<string, string> = {

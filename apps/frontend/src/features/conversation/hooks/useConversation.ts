@@ -155,9 +155,75 @@ export function useConversation() {
     );
   };
 
+  const formatNativeResultMarkdown = (nativeResult: {
+    status?: string;
+    message?: string;
+    resultData?: Record<string, unknown>;
+    durationSeconds?: number;
+  }): string => {
+    const rd = nativeResult.resultData || {};
+    const lines: string[] = [];
+    if (rd.hostname) lines.push(`- **Hostname:** \`${String(rd.hostname)}\``);
+    if (rd.cpuModel) lines.push(`- **CPU:** ${String(rd.cpuModel).trim()}${rd.cpuCores ? ` (${String(rd.cpuCores)} cores)` : ''}`);
+    if (rd.totalMemoryBytes || rd.usedMemoryPercent !== undefined) {
+      const totalGb = rd.totalMemoryBytes ? `${(Number(rd.totalMemoryBytes) / 1024 ** 3).toFixed(1)} GB` : '';
+      lines.push(`- **RAM:** ${totalGb}${rd.usedMemoryPercent !== undefined ? ` (${String(rd.usedMemoryPercent)}% used)` : ''}`);
+    }
+    if (Array.isArray(rd.processDetails)) {
+      lines.push(`- **Processes:** ${rd.processDetails.length} captured (sample: ${rd.processDetails.slice(0, 5).map((p: any) => `${p.name} (${p.pid})`).join(', ')})`);
+    }
+    if (lines.length > 0) {
+      const dur = typeof nativeResult.durationSeconds === 'number' ? ` (${Math.round(nativeResult.durationSeconds * 1000)} ms)` : '';
+      return `Verified Windows system telemetry${dur}:\n\n${lines.join('\n')}`;
+    }
+    return nativeResult.message || 'Approved action completed.';
+  };
+
+  const appendSingleResultBlock = (msgId: string, blockId: string, text: string) => {
+    convState.setConversations((prev) =>
+      prev.map((c) => {
+        if (c.id !== convState.activeConversationId) return c;
+        return {
+          ...c,
+          messages: c.messages.map((m) => {
+            if (m.id !== msgId) return m;
+            const existing = m.blocks || [];
+            if (existing.some((b) => b.id === blockId)) return m;
+            return {
+              ...m,
+              content: text,
+              blocks: [...existing, { id: blockId, type: 'markdown', content: text }],
+            };
+          }),
+        };
+      })
+    );
+  };
+
   const handleApproveAction = async (msgId: string, approvalId: string) => {
+    if (!approvalId) return;
+    if (typeof window !== 'undefined' && window.novaDesktop?.respondInferenceApproval) {
+      const ipcRes = await window.novaDesktop.respondInferenceApproval(approvalId, 'approve');
+      if (ipcRes.ok) {
+        updateApprovalBlockStatus(msgId, approvalId, 'approved');
+        if (ipcRes.nativeResult) {
+          appendSingleResultBlock(
+            msgId,
+            `b-res-${approvalId}`,
+            formatNativeResultMarkdown(ipcRes.nativeResult)
+          );
+        }
+      } else {
+        appendSingleResultBlock(
+          msgId,
+          `b-err-${approvalId}`,
+          `Approved action could not be completed (${ipcRes.error || 'ERROR'}). No result was fabricated.`
+        );
+      }
+      return;
+    }
     const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
-    if (!token || !approvalId) return;
+    if (!token) return;
     try {
       const res = await fetch(
         `${APP_CONFIG.apiBaseUrl}/inference/approvals/${encodeURIComponent(approvalId)}/approve`,
@@ -185,8 +251,21 @@ export function useConversation() {
   };
 
   const handleRejectAction = async (msgId: string, approvalId: string) => {
+    if (!approvalId) return;
+    if (typeof window !== 'undefined' && window.novaDesktop?.respondInferenceApproval) {
+      const ipcRes = await window.novaDesktop.respondInferenceApproval(approvalId, 'reject');
+      if (ipcRes.ok) {
+        updateApprovalBlockStatus(msgId, approvalId, 'rejected');
+        appendSingleResultBlock(
+          msgId,
+          `b-rej-${approvalId}`,
+          'Action rejected by user. No Windows system operation was executed.'
+        );
+      }
+      return;
+    }
     const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
-    if (!token || !approvalId) return;
+    if (!token) return;
     try {
       const res = await fetch(
         `${APP_CONFIG.apiBaseUrl}/inference/approvals/${encodeURIComponent(approvalId)}/reject`,

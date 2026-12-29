@@ -70,6 +70,9 @@ export interface ApprovalRequestData {
   actionType: string;
   riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
   status: 'pending' | 'approved' | 'rejected';
+  toolName?: string;
+  toolAction?: string;
+  toolParameters?: Record<string, unknown>;
 }
 
 export interface ResponseBlock {

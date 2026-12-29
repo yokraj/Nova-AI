@@ -28,16 +28,25 @@ class ProviderRouter:
     ) -> None:
         self.config = config or InferenceConfig()
         self.provider_manager = provider_manager or ProviderManager(config=self.config)
+        self._availability_cache: tuple[float, bool] = (0.0, False)
+        self._availability_ttl_sec: float = 15.0
         logger.info("provider_router_initialized")
 
-    async def is_ollama_available(self) -> bool:
-        """Verifies if local Ollama daemon is reachable and responding."""
+    async def is_ollama_available(self, force_refresh: bool = False) -> bool:
+        """Verifies if local Ollama daemon is reachable and responding (briefly cached)."""
+        now = time.monotonic()
+        cached_at, cached_ok = self._availability_cache
+        if not force_refresh and cached_ok and (now - cached_at) < self._availability_ttl_sec:
+            return True
         try:
             url = f"{self.config.ollama_base_url.rstrip('/')}/api/tags"
             async with httpx.AsyncClient(timeout=3.0) as client:
                 res = await client.get(url)
-                return res.status_code == 200
+                ok = res.status_code == 200
+                self._availability_cache = (now, ok)
+                return ok
         except Exception:
+            self._availability_cache = (now, False)
             return False
 
     async def dispatch_request(
@@ -102,6 +111,8 @@ class ProviderRouter:
                     "messages": chat_messages,
                     "tools": tools,
                     "stream": False,
+                    "think": False,
+                    "keep_alive": "15m",
                 }
                 if options:
                     payload["options"] = options
@@ -169,6 +180,8 @@ class ProviderRouter:
                     "model": target_model,
                     "messages": chat_messages,
                     "stream": True,
+                    "think": False,
+                    "keep_alive": "15m",
                 }
                 if options:
                     payload["options"] = options
@@ -179,6 +192,8 @@ class ProviderRouter:
                     "model": target_model,
                     "prompt": prompt,
                     "stream": True,
+                    "think": False,
+                    "keep_alive": "15m",
                 }
                 if system_prompt:
                     payload["system"] = system_prompt

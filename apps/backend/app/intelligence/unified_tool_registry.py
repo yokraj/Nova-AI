@@ -175,11 +175,10 @@ class UnifiedToolRegistry:
 
         elif tool_name == "system_control":
             act = str(arguments.get("action", "")).upper().strip()
-            if act in ("CLIPBOARD_GET", "CLIPBOARD_SET"):
-                level = ToolPermissionLevel.SENSITIVE
-                action_key = f"system_control_{act.lower()}"
-            else:
-                level = ToolPermissionLevel.USER
+            # All NativeBridge system_control actions require an explicit single-use approval token.
+            # Gate them as SENSITIVE so DynamicToolEngine pauses for user approval before execution.
+            level = ToolPermissionLevel.SENSITIVE
+            action_key = f"system_control_{act.lower()}" if act else "system_control"
 
         elif tool_name == "browser_tabs":
             act = str(arguments.get("action", "list")).lower().strip()

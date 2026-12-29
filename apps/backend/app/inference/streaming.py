@@ -53,6 +53,8 @@ class StreamingEngine:
                     "model": target_model,
                     "messages": chat_messages,
                     "stream": True,
+                    "think": False,
+                    "keep_alive": "15m",
                 }
                 if options:
                     payload["options"] = options
@@ -63,6 +65,8 @@ class StreamingEngine:
                     "model": target_model,
                     "prompt": prompt,
                     "stream": True,
+                    "think": False,
+                    "keep_alive": "15m",
                 }
                 if system_prompt:
                     payload["system"] = system_prompt

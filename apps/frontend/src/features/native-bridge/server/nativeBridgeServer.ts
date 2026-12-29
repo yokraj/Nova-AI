@@ -10,6 +10,7 @@ import { BridgeSecurityGuard } from '../security/bridgeSecurityGuard';
 import { ExecutableRegistry } from '../security/executableRegistry';
 import { BridgeOriginGuard } from '../security/bridgeOriginGuard';
 import { WindowsNativeHelper } from './windowsNativeHelper';
+import { discoverInstalledWindowsApps } from './windowsAppDiscovery';
 
 export interface ApprovalVerificationResult {
   valid: boolean;
@@ -182,10 +183,15 @@ export function runBoundedProcessEnumeration(options?: {
     }
 
     try {
+      const tasklistExe = path.join(
+        process.env.SystemRoot || 'C:\\Windows',
+        'System32',
+        'tasklist.exe'
+      );
       child = execFn(
-        'tasklist.exe',
+        tasklistExe,
         ['/FO', 'CSV', '/NH'],
-        { timeout: timeoutMs, maxBuffer, windowsHide: true },
+        { timeout: timeoutMs, maxBuffer, windowsHide: true, shell: false },
         (err, stdout) => {
           const durationMs = Date.now() - startedAt;
           if (signal?.aborted) {
@@ -283,6 +289,8 @@ export class NativeBridgeServer {
   private activeProcessEnumeration: Promise<ProcessEnumerationResult> | null = null;
   private activeProcessEnumController: AbortController | null = null;
   private activeProcessEnumRefCount = 0;
+  private recentProcessEnumCache: { at: number; result: ProcessEnumerationResult } | null = null;
+  private readonly processEnumCacheTtlMs = 2500;
   private readonly hasPinnedSecret: boolean;
   private approvalSigningSecret: string;
   private backendUrl: string;
@@ -974,12 +982,14 @@ export class NativeBridgeServer {
         }
       }
 
+      let spawnedPid: number | undefined;
       try {
         const child = spawn(trusted.windowsCommand, rawArgs, {
           shell: false,
           detached: true,
           stdio: 'ignore',
         });
+        spawnedPid = child.pid;
         child.unref();
       } catch (err: any) {
         return {
@@ -1010,6 +1020,7 @@ export class NativeBridgeServer {
           message: `${trusted.name} launched successfully on Windows workstation.`,
           durationSeconds,
           resultData: {
+            processId: spawnedPid,
             targetPath: trusted.windowsCommand,
             source: trusted.source || 'EXECUTABLE_REGISTRY',
             confidence: trusted.confidence || 0.98,
@@ -1373,17 +1384,19 @@ export class NativeBridgeServer {
         const freeMem = os.freemem();
         const usedMem = totalMem - freeMem;
         const memPercent = Math.round((usedMem / totalMem) * 100);
+        const hostname = os.hostname();
 
         return {
           requestId: request.requestId,
           status: 'COMPLETED',
           verification: 'TELEMETRY_VERIFIED',
-          message: `System info retrieved: ${cpus[0]?.model || 'CPU'}, ${Math.round(totalMem / (1024 * 1024 * 1024))}GB RAM (${memPercent}% used).`,
+          message: `System info retrieved for ${hostname}: ${cpus[0]?.model || 'CPU'}, ${Math.round(totalMem / (1024 * 1024 * 1024))}GB RAM (${memPercent}% used).`,
           durationSeconds: (Date.now() - startedAt) / 1000,
           resultData: {
             platform: os.platform(),
             arch: os.arch(),
             release: os.release(),
+            hostname,
             uptimeSeconds: os.uptime(),
             cpuModel: cpus[0]?.model || 'Unknown CPU',
             cpuCores: cpus.length,
@@ -1398,11 +1411,11 @@ export class NativeBridgeServer {
       case 'GET_STORAGE_STATUS': {
         return {
           requestId: request.requestId,
-          status: 'COMPLETED',
-          verification: 'TELEMETRY_VERIFIED',
-          message: 'Storage status query completed.',
+          status: 'UNSUPPORTED_CAPABILITY',
+          verification: 'VERIFICATION_FAILED',
+          errorReason: 'STORAGE_QUERY_NOT_IMPLEMENTED',
+          message: 'Real Windows storage telemetry is not implemented yet; refusing to return mock disk data.',
           durationSeconds: (Date.now() - startedAt) / 1000,
-          resultData: { drive: 'C:', status: 'ONLINE', isSystemDrive: true },
           timestamp: new Date().toISOString(),
         };
       }
@@ -1495,6 +1508,29 @@ export class NativeBridgeServer {
         };
       }
 
+      case 'LIST_INSTALLED_APPS': {
+        const discovery = await discoverInstalledWindowsApps(
+          Boolean((request.parameters as any)?.forceRefresh)
+        );
+        const message = discovery.partial
+          ? `Discovered ${discovery.items.length} installed Windows application(s) (partial: failed hives ${discovery.failedHives.join(', ')}).`
+          : `Discovered ${discovery.items.length} installed Windows application(s) from ${discovery.completedHives.length} registry hives.`;
+        return {
+          requestId: request.requestId,
+          status: 'COMPLETED',
+          verification: 'TELEMETRY_VERIFIED',
+          message,
+          durationSeconds: (Date.now() - startedAt) / 1000,
+          resultData: {
+            installedApps: discovery.items,
+            installedAppsPartial: discovery.partial,
+            installedAppsFailedHives: discovery.failedHives,
+            installedAppsCompletedHives: discovery.completedHives,
+          },
+          timestamp: new Date().toISOString(),
+        };
+      }
+
       case 'LIST_PROCESSES':
       case 'FIND_PROCESS': {
         if (signal?.aborted) {
@@ -1509,6 +1545,29 @@ export class NativeBridgeServer {
           };
         }
 
+        const cachedProc = this.recentProcessEnumCache;
+        if (cachedProc && cachedProc.result.ok && Date.now() - cachedProc.at < this.processEnumCacheTtlMs) {
+          const filterQuery =
+            request.action === 'FIND_PROCESS'
+              ? String(request.parameters?.processName || request.target?.rawTarget || '')
+                  .trim()
+                  .toLowerCase()
+              : '';
+          const details = filterQuery
+            ? cachedProc.result.processDetails.filter((p) => p.name.toLowerCase().includes(filterQuery))
+            : cachedProc.result.processDetails;
+          const procs = details.map((p) => p.name);
+          return {
+            requestId: request.requestId,
+            status: 'COMPLETED',
+            verification: 'PROCESS_RUNNING',
+            message: `Retrieved active Windows processes (${procs.length} listed, cached).`,
+            durationSeconds: (Date.now() - startedAt) / 1000,
+            resultData: { processes: procs, processDetails: details },
+            timestamp: new Date().toISOString(),
+          };
+        }
+
         if (!this.activeProcessEnumeration) {
           const enumController = new AbortController();
           this.activeProcessEnumController = enumController;
@@ -1516,10 +1575,17 @@ export class NativeBridgeServer {
             timeoutMs: PROCESS_ENUMERATION_DEFAULT_TIMEOUT_MS,
             maxEntries: PROCESS_ENUMERATION_MAX_ENTRIES,
             signal: enumController.signal,
-          }).finally(() => {
-            this.activeProcessEnumeration = null;
-            this.activeProcessEnumController = null;
-          });
+          })
+            .then((res) => {
+              if (res.ok) {
+                this.recentProcessEnumCache = { at: Date.now(), result: res };
+              }
+              return res;
+            })
+            .finally(() => {
+              this.activeProcessEnumeration = null;
+              this.activeProcessEnumController = null;
+            });
         }
 
         const sharedPromise = this.activeProcessEnumeration;

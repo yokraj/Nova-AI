@@ -30,6 +30,21 @@ export type SwarmApprovalHandler = (
   request: SwarmApprovalRequest
 ) => Promise<SwarmApprovalDecision>;
 
+export type SwarmRecoveryDecision =
+  | 'SKIP_COMPLETED'
+  | 'ELIGIBLE_READ_ONLY'
+  | 'MANUAL_REVIEW_REQUIRED'
+  | 'BLOCKED';
+
+export interface SwarmRecoveryPolicy {
+  decisions: Record<string, SwarmRecoveryDecision>;
+  acquireClaim?: (taskId: string, decision: SwarmRecoveryDecision) => boolean | Promise<boolean>;
+  releaseClaim?: (
+    taskId: string,
+    status: 'COMPLETED' | 'FAILED' | 'MANUAL_REVIEW_REQUIRED' | 'CANCELLED'
+  ) => void | Promise<void>;
+}
+
 export interface SwarmOrchestratorOptions {
   approvalHandler?: SwarmApprovalHandler;
   approvalTimeoutMs?: number;
@@ -41,6 +56,7 @@ export interface SwarmOrchestratorOptions {
   llmPlanner?: SwarmLlmPlanner;
   memoryBridge?: SwarmMemoryBridge;
   onTraceEvent?: (event: SwarmTraceEvent) => void;
+  recoveryPolicy?: SwarmRecoveryPolicy;
 }
 
 import {
@@ -83,6 +99,7 @@ export class SwarmOrchestrator {
   private llmPlanner: SwarmLlmPlanner;
   private memoryBridge?: SwarmMemoryBridge;
   private onTraceEvent?: (event: SwarmTraceEvent) => void;
+  private recoveryPolicy?: SwarmRecoveryPolicy;
 
   private events: SwarmEvent[] = [];
   private isCancelled = false;
@@ -109,6 +126,7 @@ export class SwarmOrchestrator {
     this.llmPlanner = options?.llmPlanner ?? new SwarmLlmPlanner();
     this.memoryBridge = options?.memoryBridge;
     this.onTraceEvent = options?.onTraceEvent;
+    this.recoveryPolicy = options?.recoveryPolicy;
   }
 
   cancelSwarm(): void {
@@ -448,7 +466,82 @@ export class SwarmOrchestrator {
         }
 
         activeTaskOwners.set(t.taskId, t.assignedAgentId);
+        let recoveryClaimAcquired = false;
+        let recoveryClaimFinalStatus: 'COMPLETED' | 'FAILED' | 'MANUAL_REVIEW_REQUIRED' | 'CANCELLED' = 'FAILED';
         try {
+        // V1.3.5.1: Enforce persisted recovery decision BEFORE any execution or approval bypass
+        const recoveryDecision = this.recoveryPolicy?.decisions
+          ? this.recoveryPolicy.decisions[t.taskId]
+          : undefined;
+        if (recoveryDecision === 'SKIP_COMPLETED') {
+          t.state = 'COMPLETED';
+          t.outputSummary = t.outputSummary || 'Skipped already-completed task during recovery.';
+          completedTaskIds.add(t.taskId);
+          contextStore.recordTaskOutput(t.taskId, t.outputSummary, { verified: true });
+          trace.record({
+            eventType: 'TASK_COMPLETED',
+            status: 'COMPLETED',
+            taskId: t.taskId,
+            agentId: t.assignedAgentId,
+            message: `Skipped already-completed task "${t.title}" (no replay).`,
+            metadata: { recoveryDecision: 'SKIP_COMPLETED', replayed: false },
+          });
+          return;
+        }
+        if (recoveryDecision === 'BLOCKED') {
+          t.state = 'FAILED';
+          t.errorReason = 'RECOVERY_BLOCKED';
+          trace.record({
+            eventType: 'TASK_BLOCKED',
+            status: 'FAILED',
+            taskId: t.taskId,
+            agentId: t.assignedAgentId,
+            message: `Task "${t.title}" rejected by recovery policy (RECOVERY_BLOCKED).`,
+            metadata: { recoveryDecision: 'BLOCKED', errorReason: 'RECOVERY_BLOCKED' },
+          });
+          this.recordEvent('FAILED', `Task "${t.title}" rejected by recovery policy (RECOVERY_BLOCKED).`, t.taskId, t.assignedAgentId);
+          return;
+        }
+        if (
+          recoveryDecision === 'ELIGIBLE_READ_ONLY' &&
+          t.toolName &&
+          getSwarmToolRiskLevel(t.toolName) !== 'LOW'
+        ) {
+          t.state = 'FAILED';
+          t.errorReason = 'RECOVERY_NOT_READ_ONLY';
+          trace.record({
+            eventType: 'TASK_BLOCKED',
+            status: 'FAILED',
+            taskId: t.taskId,
+            agentId: t.assignedAgentId,
+            message: `Task "${t.title}" blocked: non-read-only tool cannot use ELIGIBLE_READ_ONLY recovery.`,
+            metadata: { recoveryDecision, errorReason: 'RECOVERY_NOT_READ_ONLY' },
+          });
+          return;
+        }
+        if (recoveryDecision && this.recoveryPolicy?.acquireClaim) {
+          let claimed = false;
+          try {
+            claimed = await this.recoveryPolicy.acquireClaim(t.taskId, recoveryDecision);
+          } catch {
+            claimed = false;
+          }
+          if (!claimed) {
+            t.state = 'FAILED';
+            t.errorReason = 'RECOVERY_CLAIM_DENIED';
+            trace.record({
+              eventType: 'TASK_BLOCKED',
+              status: 'FAILED',
+              taskId: t.taskId,
+              agentId: t.assignedAgentId,
+              message: `Task "${t.title}" blocked: could not acquire exclusive recovery claim.`,
+              metadata: { recoveryDecision, errorReason: 'RECOVERY_CLAIM_DENIED' },
+            });
+            return;
+          }
+          recoveryClaimAcquired = true;
+        }
+
         t.state = 'RUNNING';
         t.startedAt = new Date().toISOString();
         contextStore.buildTaskContext(t, 400, 1500, { verifiedOnly: true });
@@ -458,7 +551,7 @@ export class SwarmOrchestrator {
           taskId: t.taskId,
           agentId: t.assignedAgentId,
           message: `Started "${t.title}" (${t.assignedAgentName}).`,
-          metadata: { wave: waveByTaskId.get(t.taskId), toolName: t.toolName },
+          metadata: { wave: waveByTaskId.get(t.taskId), toolName: t.toolName, recoveryDecision },
         });
         this.recordEvent('RUNNING', `Agent "${t.assignedAgentName}" started task: ${t.title}`, t.taskId, t.assignedAgentId);
 
@@ -470,24 +563,46 @@ export class SwarmOrchestrator {
             arguments: t.toolArguments || {},
             riskLevel: getSwarmToolRiskLevel(t.toolName),
           });
+          const requiresFreshApproval =
+            perm.requiresApproval || recoveryDecision === 'MANUAL_REVIEW_REQUIRED';
 
-          if (perm.requiresApproval) {
+          if (requiresFreshApproval) {
             t.state = 'AWAITING_APPROVAL';
+            const approvalReason =
+              recoveryDecision === 'MANUAL_REVIEW_REQUIRED'
+                ? `Recovery requires fresh explicit approval for "${t.title}".`
+                : perm.reason;
             trace.record({
               eventType: 'APPROVAL_REQUESTED',
               status: 'AWAITING_APPROVAL',
               taskId: t.taskId,
               agentId: t.assignedAgentId,
-              message: `Approval requested for "${t.title}": ${perm.reason}`,
-              metadata: { toolName: t.toolName, wave: waveByTaskId.get(t.taskId) },
+              message: `Approval requested for "${t.title}": ${approvalReason}`,
+              metadata: { toolName: t.toolName, wave: waveByTaskId.get(t.taskId), recoveryDecision },
             });
-            this.recordEvent('AWAITING_APPROVAL', `Task "${t.title}" requires user approval: ${perm.reason}`, t.taskId, t.assignedAgentId);
-            this.communicator.sendMessage(t.assignedAgentId, t.assignedAgentName, 'AGENT_APPROVAL_REQUIRED', perm.reason);
+            this.recordEvent('AWAITING_APPROVAL', `Task "${t.title}" requires user approval: ${approvalReason}`, t.taskId, t.assignedAgentId);
+            this.communicator.sendMessage(t.assignedAgentId, t.assignedAgentName, 'AGENT_APPROVAL_REQUIRED', approvalReason);
 
             if (!this.approvalHandler) {
-              t.errorReason = 'APPROVAL_REQUIRED';
+              t.state = recoveryDecision === 'MANUAL_REVIEW_REQUIRED' ? 'FAILED' : 'AWAITING_APPROVAL';
+              t.errorReason =
+                recoveryDecision === 'MANUAL_REVIEW_REQUIRED'
+                  ? 'RECOVERY_MANUAL_REVIEW_REQUIRED'
+                  : 'APPROVAL_REQUIRED';
+              recoveryClaimFinalStatus =
+                recoveryDecision === 'MANUAL_REVIEW_REQUIRED' ? 'MANUAL_REVIEW_REQUIRED' : 'FAILED';
+              if (recoveryDecision === 'MANUAL_REVIEW_REQUIRED') {
+                trace.record({
+                  eventType: 'TASK_FAILED',
+                  status: 'FAILED',
+                  taskId: t.taskId,
+                  agentId: t.assignedAgentId,
+                  message: `Task "${t.title}" halted: fresh approval required for recovery.`,
+                  metadata: { errorReason: 'RECOVERY_MANUAL_REVIEW_REQUIRED' },
+                });
+              }
               this.recordEvent(
-                'AWAITING_APPROVAL',
+                recoveryDecision === 'MANUAL_REVIEW_REQUIRED' ? 'FAILED' : 'AWAITING_APPROVAL',
                 `Task "${t.title}" paused: explicit user approval handler is not connected.`,
                 t.taskId,
                 t.assignedAgentId
@@ -786,6 +901,19 @@ export class SwarmOrchestrator {
           });
           this.recordEvent('FAILED', `Task "${t.title}" failed (${t.errorReason}).`, t.taskId, t.assignedAgentId);
         } finally {
+          if (recoveryClaimAcquired && this.recoveryPolicy?.releaseClaim) {
+            try {
+              const claimFinal: 'COMPLETED' | 'FAILED' | 'MANUAL_REVIEW_REQUIRED' | 'CANCELLED' =
+                t.state === 'COMPLETED'
+                  ? 'COMPLETED'
+                  : t.state === 'CANCELLED'
+                    ? 'CANCELLED'
+                    : recoveryClaimFinalStatus;
+              await this.recoveryPolicy.releaseClaim(t.taskId, claimFinal);
+            } catch {
+              // Claim finalization error must not mask task state
+            }
+          }
           activeTaskOwners.delete(t.taskId);
         }
       };

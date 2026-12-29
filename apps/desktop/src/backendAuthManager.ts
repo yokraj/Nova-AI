@@ -245,11 +245,19 @@ export class BackendAuthManager {
    * - Refreshes once on HTTP 401 and retries once.
    * - Never refreshes on HTTP 403.
    */
-  async fetchWithAuth(relativePath: string, init: RequestInit = {}): Promise<Response> {
+  async fetchWithAuth(
+    relativePath: string,
+    init: RequestInit = {},
+    options?: { timeoutMs?: number }
+  ): Promise<Response> {
     if (typeof relativePath !== 'string' || !relativePath.startsWith('/')) {
       throw new Error('fetchWithAuth requires a relative path starting with "/".');
     }
     const url = `${this.baseUrl}${relativePath}`;
+    const timeoutMs =
+      typeof options?.timeoutMs === 'number' && options.timeoutMs > 0
+        ? options.timeoutMs
+        : this.timeoutMs;
     const makeHeaders = (token: string | null): Record<string, string> => {
       const base = (init.headers && typeof init.headers === 'object' && !Array.isArray(init.headers))
         ? { ...(init.headers as Record<string, string>) }
@@ -263,7 +271,7 @@ export class BackendAuthManager {
     const firstRes = await this.fetchWithTimeout(
       url,
       { ...init, headers: makeHeaders(this.accessToken) },
-      this.timeoutMs
+      timeoutMs
     );
 
     if (firstRes.status === 403 || firstRes.status !== 401) {
@@ -278,7 +286,7 @@ export class BackendAuthManager {
     return this.fetchWithTimeout(
       url,
       { ...init, headers: makeHeaders(this.accessToken) },
-      this.timeoutMs
+      timeoutMs
     );
   }
 

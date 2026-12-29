@@ -31,6 +31,24 @@ export interface NovaDesktopBridge {
     approved: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   getSwarmState?: () => Promise<Record<string, unknown>>;
+  listSwarmHistory?: (options?: { limit?: number; status?: string }) => Promise<Record<string, unknown>>;
+  getSwarmHistoryRun?: (runId: string) => Promise<Record<string, unknown>>;
+  assessSwarmRecovery?: (runId: string) => Promise<Record<string, unknown>>;
+  listSwarmRecoveryClaims?: (options?: {
+    unresolvedOnly?: boolean;
+    staleThresholdMs?: number;
+  }) => Promise<Record<string, unknown>>;
+  reconcileSwarmClaim?: (payload: {
+    runId: string;
+    taskId: string;
+    claimId: string;
+    expectedStatus: string;
+    expectedUpdatedAt: string;
+    outcome: 'CONFIRMED_COMPLETED' | 'CONFIRMED_NOT_EXECUTED' | 'OUTCOME_UNKNOWN';
+    reason: string;
+    evidenceRef: string;
+    confirmed: boolean;
+  }) => Promise<Record<string, unknown>>;
   onSwarmEvent?: (callback: (event: Record<string, unknown>) => void) => () => void;
   onSwarmApprovalRequest?: (callback: (req: Record<string, unknown>) => void) => () => void;
   getAuthStatus?: () => Promise<{ authenticated: boolean; usernameOrEmail?: string }>;
@@ -52,6 +70,59 @@ export interface NovaDesktopBridge {
   logout?: () => Promise<{
     ok: boolean;
     status: { authenticated: boolean; usernameOrEmail?: string };
+    error?: string;
+  }>;
+  inferenceChat?: (payload: {
+    prompt: string;
+    model?: string;
+    messages?: Array<{ role: string; content: string }>;
+    conversationId?: string;
+    approvalToken?: string;
+  }) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+  }>;
+  listWindowsApps?: (options?: { forceRefresh?: boolean }) => Promise<{
+    ok: boolean;
+    installedApps: Array<{
+      id: string;
+      name: string;
+      executablePath?: string;
+      publisher?: string;
+      source: string;
+      isSystem?: boolean;
+    }>;
+    partial?: boolean;
+    failedHives?: string[];
+    completedHives?: string[];
+    runningProcesses: Array<{ name: string; pid: number }>;
+    error?: string;
+  }>;
+  launchWindowsApp?: (payload: {
+    appName: string;
+    approved: boolean;
+  }) => Promise<{
+    ok: boolean;
+    processId?: number;
+    targetPath?: string;
+    message?: string;
+    error?: string;
+  }>;
+  respondInferenceApproval?: (
+    approvalId: string,
+    decision: 'approve' | 'reject'
+  ) => Promise<{
+    ok: boolean;
+    decision?: 'approve' | 'reject';
+    nativeResult?: {
+      status?: string;
+      message?: string;
+      resultData?: Record<string, unknown>;
+      errorReason?: string;
+      durationSeconds?: number;
+    };
     error?: string;
   }>;
   toggleCompanionPetWindow?: () => Promise<{ ok: boolean; visible: boolean }>;

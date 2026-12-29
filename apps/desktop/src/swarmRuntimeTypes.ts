@@ -92,6 +92,28 @@ export interface SwarmRuntimeModule {
     stop(): Promise<void>;
     getSessionSecret(): string;
   };
+  NativeBridgeClient: new (baseUrl?: string) => {
+    executeNative(request: {
+      requestId: string;
+      userId: string;
+      capability: string;
+      action: string;
+      target: Record<string, unknown>;
+      parameters: Record<string, unknown>;
+      authorization: {
+        userId: string;
+        sessionToken: string;
+        approvalToken: string;
+        approvedBy: string;
+      };
+    }): Promise<{
+      status: string;
+      message?: string;
+      resultData?: Record<string, unknown>;
+      errorReason?: string;
+      durationSeconds?: number;
+    }>;
+  };
   SwarmMemoryBridge: new (options?: {
     baseUrl?: string;
     limit?: number;
@@ -110,4 +132,15 @@ export interface SwarmRuntimeModule {
     target: Record<string, unknown>,
     parameters: Record<string, unknown>
   ): string;
+  SwarmAgentSelector?: new () => {
+    getAvailableRoster(): Array<{
+      agentId: string;
+      name: string;
+      domain: string;
+      capabilities: string[];
+      tools: string[];
+      workload: number;
+      isAvailable: boolean;
+    }>;
+  };
 }

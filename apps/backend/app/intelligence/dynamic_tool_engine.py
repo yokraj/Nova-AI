@@ -148,6 +148,54 @@ class DynamicToolEngine:
             self.provider_router = provider_router
         logger.info("dynamic_tool_engine_initialized", tools_available=len(self.tools.list_tools()))
 
+    @staticmethod
+    def _select_relevant_schemas(
+        prompt: str, schemas: List[Dict[str, Any]]
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Selects only relevant tool schemas to cut prompt tokens without disabling real tool use."""
+        p = (prompt or "").lower()
+        system_kws = (
+            "system", "cpu", "ram", "memory", "host", "hostname", "process", "pid",
+            "disk", "storage", "battery", "hardware", "os ", "windows", "uptime", "spec",
+        )
+        file_kws = ("file", "folder", "directory", "dir", "path", "read", "write", "create", "save", "document", "txt", "pdf", "md", "json", "csv")
+        desktop_kws = ("open", "launch", "start", "close", "window", "app", "notepad", "chrome", "screenshot", "click", "mouse", "keyboard", "type", "press", "hotkey", "focus")
+        browser_kws = ("browser", "website", "url", "http", "tab", "form", "download", "page", "navigate", "web")
+        code_kws = ("code", "function", "class", "ast", "python", ".py", ".ts", ".js", "inspect")
+        math_kws = ("calc", "calculate", "compute", "math", "+", "-", "*", "/", "%", "sum", "average")
+
+        selected_names: Set[str] = set()
+        if any(k in p for k in system_kws):
+            selected_names.update({"system_control"})
+        if any(k in p for k in file_kws):
+            selected_names.update({"read_document", "create_file", "file_operation"})
+        if any(k in p for k in desktop_kws):
+            selected_names.update({
+                "open_application", "verify_application", "close_application",
+                "list_windows", "get_active_window", "focus_window", "close_window",
+                "keyboard_type", "keyboard_press", "keyboard_combination",
+                "mouse_move", "mouse_click", "capture_screenshot",
+            })
+        if any(k in p for k in browser_kws):
+            selected_names.update({
+                "browser_navigate", "browser_observe", "browser_extract",
+                "browser_tabs", "browser_fill_form", "browser_submit_form", "browser_download",
+            })
+        if any(k in p for k in code_kws):
+            selected_names.update({"analyze_code", "read_document"})
+        if any(k in p for k in math_kws):
+            selected_names.update({"calculate_math"})
+
+        if not selected_names:
+            # Pure conversational message — skip sending 10+ KB of unrelated tool schemas
+            return None
+
+        filtered = [
+            s for s in schemas
+            if s.get("function", {}).get("name") in selected_names
+        ]
+        return filtered if filtered else schemas
+
     async def execute_tool_loop(
         self,
         prompt: str,
@@ -175,8 +223,9 @@ class DynamicToolEngine:
             else self.SYSTEM_INSTRUCTION
         )
 
-        # Dynamic tool schema discovery
-        schemas = self.tools.get_tool_schemas()
+        # Dynamic tool schema discovery (filtered to relevant category to avoid sending 10+ KB unused schemas)
+        all_schemas = self.tools.get_tool_schemas()
+        schemas = self._select_relevant_schemas(prompt, all_schemas)
 
         # Build initial conversational message sequence
         working_messages: List[Dict[str, Any]] = []
@@ -198,7 +247,7 @@ class DynamicToolEngine:
             model=model,
             provider=provider,
             max_rounds=max_rounds,
-            available_tools=len(schemas),
+            available_tools=len(schemas) if schemas else 0,
             has_approval_token=bool(approval_token),
         )
 
@@ -589,7 +638,16 @@ class DynamicToolEngine:
 
             if any_requires_approval:
                 loop_status = "NEEDS_APPROVAL"
-                # Proceed to next turn to let LLM acknowledge the hold to the user
+                pending_inv = next((i for i in invocations if i.requires_approval), None)
+                if pending_inv:
+                    final_content = (
+                        f"Approval is required before running `{pending_inv.tool_name}` "
+                        f"({pending_inv.arguments.get('action', 'action')}). "
+                        f"Nothing has been executed yet."
+                    )
+                else:
+                    final_content = "Approval is required before running this action. Nothing has been executed yet."
+                break
 
         # If loop reached max rounds without producing natural language content,
         # request one final summary turn without tools

@@ -38,19 +38,48 @@ from app.inference.schemas import (
 logger = structlog.get_logger(__name__)
 
 
+_SHARED_MODEL_ROUTER: Optional[ModelRouter] = None
+_SHARED_PROVIDER_ROUTER: Optional[ProviderRouter] = None
+_SHARED_GPU_SCHEDULER: Optional[GPUScheduler] = None
+_SHARED_STATS_TRACKER: Optional[InferenceStatisticsTracker] = None
+_SHARED_CALCULATOR: Optional[DeterministicCalculator] = None
+_SHARED_RESPONSE_VALIDATOR: Optional[ResponseValidator] = None
+_SHARED_DOCUMENT_RESOLVER: Optional[DocumentContextResolver] = None
+_SHARED_AGENT_ENGINE: Optional[AgentExecutionEngine] = None
+
+
 class InferenceService:
     """Business service handling non-streaming chat inference execution."""
 
     def __init__(self, repository: InferenceRepository) -> None:
+        global _SHARED_MODEL_ROUTER, _SHARED_PROVIDER_ROUTER, _SHARED_GPU_SCHEDULER
+        global _SHARED_STATS_TRACKER, _SHARED_CALCULATOR, _SHARED_RESPONSE_VALIDATOR
+        global _SHARED_DOCUMENT_RESOLVER, _SHARED_AGENT_ENGINE
         self.repository = repository
-        self.model_router = ModelRouter()
-        self.provider_router = ProviderRouter()
-        self.gpu_scheduler = GPUScheduler()
-        self.stats_tracker = InferenceStatisticsTracker()
-        self.calculator = DeterministicCalculator()
-        self.response_validator = ResponseValidator()
-        self.document_resolver = DocumentContextResolver()
-        self.agent_engine = AgentExecutionEngine()
+        if _SHARED_MODEL_ROUTER is None:
+            _SHARED_MODEL_ROUTER = ModelRouter()
+        if _SHARED_PROVIDER_ROUTER is None:
+            _SHARED_PROVIDER_ROUTER = ProviderRouter()
+        if _SHARED_GPU_SCHEDULER is None:
+            _SHARED_GPU_SCHEDULER = GPUScheduler()
+        if _SHARED_STATS_TRACKER is None:
+            _SHARED_STATS_TRACKER = InferenceStatisticsTracker()
+        if _SHARED_CALCULATOR is None:
+            _SHARED_CALCULATOR = DeterministicCalculator()
+        if _SHARED_RESPONSE_VALIDATOR is None:
+            _SHARED_RESPONSE_VALIDATOR = ResponseValidator()
+        if _SHARED_DOCUMENT_RESOLVER is None:
+            _SHARED_DOCUMENT_RESOLVER = DocumentContextResolver()
+        if _SHARED_AGENT_ENGINE is None:
+            _SHARED_AGENT_ENGINE = AgentExecutionEngine()
+        self.model_router = _SHARED_MODEL_ROUTER
+        self.provider_router = _SHARED_PROVIDER_ROUTER
+        self.gpu_scheduler = _SHARED_GPU_SCHEDULER
+        self.stats_tracker = _SHARED_STATS_TRACKER
+        self.calculator = _SHARED_CALCULATOR
+        self.response_validator = _SHARED_RESPONSE_VALIDATOR
+        self.document_resolver = _SHARED_DOCUMENT_RESOLVER
+        self.agent_engine = _SHARED_AGENT_ENGINE
         logger.info("inference_service_initialized")
 
     async def execute_chat(

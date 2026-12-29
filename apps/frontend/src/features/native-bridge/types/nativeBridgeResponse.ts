@@ -64,6 +64,7 @@ export interface NativeBridgeResponse {
     platform?: string;
     arch?: string;
     release?: string;
+    hostname?: string;
     uptimeSeconds?: number;
     cpuModel?: string;
     cpuCores?: number;
@@ -84,6 +85,17 @@ export interface NativeBridgeResponse {
     interfaceCount?: number;
     processes?: string[];
     processDetails?: Array<{ name: string; pid: number }>;
+    installedApps?: Array<{
+      id: string;
+      name: string;
+      executablePath?: string;
+      publisher?: string;
+      source: string;
+      isSystem?: boolean;
+    }>;
+    installedAppsPartial?: boolean;
+    installedAppsFailedHives?: string[];
+    installedAppsCompletedHives?: string[];
     format?: string;
     width?: number;
     height?: number;

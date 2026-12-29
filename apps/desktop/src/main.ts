@@ -5,6 +5,14 @@ import { app, BrowserWindow, globalShortcut, ipcMain } from 'electron';
 import { CompanionShortcutManager } from './shortcutManager';
 import { BackendAuthManager } from './backendAuthManager';
 import { ApprovedTaskLedger, computeCanonicalArgsHash, SwarmApprovalBroker } from './swarmRunner';
+import {
+  assessRunRecovery,
+  isSideEffectingTool,
+  PersistedSwarmRunStatus,
+  PersistedSwarmTaskSummary,
+  ReconciliationOutcome,
+  SwarmHistoryStore,
+} from './swarmHistoryStore';
 import type { SwarmRuntimeModule } from './swarmRuntimeTypes';
 
 let mainWindow: BrowserWindow | null = null;
@@ -12,9 +20,49 @@ let companionWindow: BrowserWindow | null = null;
 let shortcutManager: CompanionShortcutManager | null = null;
 const swarmBroker = new SwarmApprovalBroker();
 const backendAuth = new BackendAuthManager();
+let historyStore: SwarmHistoryStore | null = null;
 let bridgeServer: InstanceType<SwarmRuntimeModule['NativeBridgeServer']> | null = null;
 let bridgeApprovalSecret: string | null = null;
 let bridgeStarted = false;
+let bridgeStartPromise: Promise<boolean> | null = null;
+const pendingChatApprovals = new Map<
+  string,
+  {
+    toolName: string;
+    action: string;
+    parameters: Record<string, unknown>;
+    userId: string;
+    createdAtMs: number;
+  }
+>();
+const ALLOWLISTED_CHAT_SYSTEM_ACTIONS = new Set([
+  'GET_SYSTEM_INFO',
+  'LIST_PROCESSES',
+  'GET_ACTIVE_WINDOW',
+  'LIST_INSTALLED_APPS',
+]);
+const activeAppLaunches = new Set<string>();
+
+async function ensureNativeBridgeStarted(): Promise<boolean> {
+  if (bridgeStarted && bridgeServer) return true;
+  if (bridgeStartPromise) return bridgeStartPromise;
+  bridgeStartPromise = (async () => {
+    try {
+      const { NativeBridgeServer } = loadSwarmRuntime();
+      if (!bridgeServer) {
+        bridgeApprovalSecret = crypto.randomBytes(32).toString('hex');
+        bridgeServer = new NativeBridgeServer({ approvalSecret: bridgeApprovalSecret });
+      }
+      bridgeStarted = await bridgeServer.start(3001);
+      return bridgeStarted;
+    } catch {
+      return false;
+    } finally {
+      bridgeStartPromise = null;
+    }
+  })();
+  return bridgeStartPromise;
+}
 let activeOrchestrator: InstanceType<SwarmRuntimeModule['SwarmOrchestrator']> | null = null;
 const MAX_RECENT_TRACE_EVENTS = 200;
 let recentTraceEvents: Array<Record<string, unknown>> = [];
@@ -156,23 +204,38 @@ function createMainWindow(): BrowserWindow {
   }
 
   const target = resolveFrontendTarget();
-  const initialHash = backendAuth.getStatus().authenticated ? '/' : '/auth';
+  const initialPath = backendAuth.getStatus().authenticated ? '/' : '/auth';
   if (target.file) {
-    void win.loadFile(target.file, { hash: initialHash });
+    void win.loadFile(target.file, { hash: initialPath });
   } else if (target.url) {
-    void win.loadURL(`${target.url}#${initialHash}`);
+    const base = target.url.replace(/\/+$/, '');
+    void win.loadURL(`${base}${initialPath}`);
   }
 
-  // Main-process navigation guard: bounce unauthenticated in-page hash navigation back to #/auth
+  // Main-process navigation guard: bounce unauthenticated in-page navigation back to /auth
+  // Supports both HashRouter (file:// production) and BrowserRouter (http:// dev) without reload loops
   win.webContents.on('did-navigate-in-page', (_event, url) => {
     if (backendAuth.getStatus().authenticated) return;
-    const hashIndex = url.indexOf('#');
-    const hash = hashIndex >= 0 ? url.slice(hashIndex) : '';
-    if (hash === '#/auth' || hash.startsWith('#/auth?')) return;
+    let isAuthRoute = false;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'file:') {
+        const hash = parsed.hash || '';
+        isAuthRoute =
+          hash === '#/auth' || hash.startsWith('#/auth?') || hash.startsWith('#/auth/');
+      } else {
+        isAuthRoute =
+          parsed.pathname === '/auth' || parsed.pathname.startsWith('/auth/');
+      }
+    } catch {
+      isAuthRoute = url.includes('#/auth');
+    }
+    if (isAuthRoute) return;
     if (target.file) {
-      void win.loadFile(target.file, { hash: '/auth' });
+      // Avoid full win.loadFile() reload loop on in-page hash navigation
+      void win.webContents.executeJavaScript("if (window.location.hash !== '#/auth') window.location.hash = '#/auth';", true);
     } else if (target.url) {
-      void win.loadURL(`${target.url}#/auth`);
+      void win.webContents.executeJavaScript("if (window.location.pathname !== '/auth') window.history.replaceState(null, '', '/auth');", true);
     }
   });
 
@@ -285,7 +348,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('nova:auth:status', (event) => {
     if (!isAuthorizedSender(event)) return { authenticated: false };
-    return backendAuth.getStatus();
+    try {
+      return backendAuth.getStatus();
+    } catch {
+      return { authenticated: false };
+    }
   });
 
   ipcMain.handle('nova:auth:register', async (event, payload: unknown) => {
@@ -332,9 +399,487 @@ function registerIpcHandlers(): void {
     return backendAuth.logout();
   });
 
+  ipcMain.handle('nova:inference:chat', async (event, rawPayload: unknown) => {
+    const authStatus = backendAuth.getStatus();
+    const hasAccessToken = Boolean(backendAuth.getAccessToken());
+    if (!isAuthorizedSender(event)) {
+      console.warn('[nova:inference:chat] denied: UNAUTHORIZED_SENDER');
+      return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    }
+    if (!authStatus.authenticated || !hasAccessToken) {
+      console.warn('[nova:inference:chat] denied: AUTH_REQUIRED', {
+        authenticated: authStatus.authenticated,
+        hasAccessToken,
+      });
+      return { ok: false, status: 401, error: 'AUTH_REQUIRED' };
+    }
+    if (!rawPayload || typeof rawPayload !== 'object') {
+      console.warn('[nova:inference:chat] rejected: INVALID_PROMPT (payload type)');
+      return { ok: false, status: 400, error: 'INVALID_PROMPT' };
+    }
+    const p = rawPayload as Record<string, unknown>;
+    const prompt = typeof p.prompt === 'string' ? p.prompt.trim() : '';
+    if (!prompt) {
+      console.warn('[nova:inference:chat] rejected: INVALID_PROMPT (empty)');
+      return { ok: false, status: 400, error: 'INVALID_PROMPT' };
+    }
+    const safeMessages = Array.isArray(p.messages)
+      ? p.messages
+          .filter(
+            (m): m is { role: string; content: string } =>
+              Boolean(m) &&
+              typeof m === 'object' &&
+              typeof (m as Record<string, unknown>).role === 'string' &&
+              typeof (m as Record<string, unknown>).content === 'string'
+          )
+          .map((m) => ({ role: m.role, content: m.content }))
+      : undefined;
+    try {
+      const t0 = Date.now();
+      const res = await backendAuth.fetchWithAuth(
+        '/api/v1/inference/chat',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt,
+            model: typeof p.model === 'string' ? p.model : 'qwen3:8b',
+            messages: safeMessages && safeMessages.length > 0 ? safeMessages : undefined,
+            conversation_id: typeof p.conversationId === 'string' ? p.conversationId : undefined,
+            tools_enabled: true,
+            use_deterministic_tools: true,
+            approval_token: typeof p.approvalToken === 'string' ? p.approvalToken : undefined,
+          }),
+        },
+        { timeoutMs: 90_000 }
+      );
+      const elapsedMs = Date.now() - t0;
+      if (!res.ok) {
+        let detail = `BACKEND_HTTP_${res.status}`;
+        if (res.status === 401 || res.status === 403) {
+          detail = res.status === 401 ? 'AUTH_REQUIRED' : 'PERMISSION_DENIED';
+        }
+        console.warn('[nova:inference:chat] backend rejected', {
+          status: res.status,
+          error: detail,
+          elapsedMs,
+        });
+        return { ok: false, status: res.status, error: detail };
+      }
+      const data = (await res.json()) as Record<string, unknown>;
+      // Capture pending approval metadata inside main-process memory so renderer cannot tamper with args
+      const toolCalls = Array.isArray(data.tool_calls) ? data.tool_calls : [];
+      for (const tc of toolCalls) {
+        if (tc && typeof tc === 'object') {
+          const rec = tc as Record<string, unknown>;
+          if (rec.requires_approval === true && typeof rec.approval_id === 'string') {
+            const args =
+              rec.arguments && typeof rec.arguments === 'object'
+                ? (rec.arguments as Record<string, unknown>)
+                : {};
+            const action = typeof args.action === 'string' ? args.action.toUpperCase().trim() : '';
+            const params =
+              args.parameters && typeof args.parameters === 'object'
+                ? (args.parameters as Record<string, unknown>)
+                : {};
+            pendingChatApprovals.set(rec.approval_id, {
+              toolName: typeof rec.tool_name === 'string' ? rec.tool_name : '',
+              action,
+              parameters: params,
+              userId: authStatus.usernameOrEmail || 'authenticated-user',
+              createdAtMs: Date.now(),
+            });
+          }
+        }
+      }
+      console.info('[nova:inference:chat] backend ok', {
+        status: res.status,
+        elapsedMs,
+        hasContent: typeof data.content === 'string' && data.content.length > 0,
+        toolCalls: toolCalls.length,
+      });
+      return { ok: true, status: 200, data };
+    } catch (err) {
+      const errName = err instanceof Error ? err.name : 'UnknownError';
+      const errMsg = err instanceof Error ? err.message : '';
+      let errorCode = 'BACKEND_UNAVAILABLE';
+      let statusCode = 503;
+      if (errMsg === 'NOT_AUTHENTICATED') {
+        errorCode = 'AUTH_REQUIRED';
+        statusCode = 401;
+      } else if (errName === 'AbortError') {
+        errorCode = 'BACKEND_TIMEOUT';
+        statusCode = 504;
+      }
+      console.warn('[nova:inference:chat] request error', {
+        errName,
+        errorCode,
+        statusCode,
+      });
+      return { ok: false, status: statusCode, error: errorCode };
+    }
+  });
+
+  ipcMain.handle('nova:apps:list', async (event, rawOptions: unknown) => {
+    if (!isAuthorizedSender(event)) {
+      return { ok: false, error: 'UNAUTHORIZED_SENDER', installedApps: [], runningProcesses: [] };
+    }
+    const forceRefresh =
+      Boolean(rawOptions && typeof rawOptions === 'object' && (rawOptions as Record<string, unknown>).forceRefresh === true);
+    try {
+      const started = await ensureNativeBridgeStarted();
+      if (!started || !bridgeServer || !bridgeApprovalSecret) {
+        return { ok: false, error: 'NATIVE_BRIDGE_UNAVAILABLE', installedApps: [], runningProcesses: [] };
+      }
+      const sessionToken = bridgeServer.getSessionSecret();
+      const userId = backendAuth.getStatus().usernameOrEmail || 'electron-desktop-owner';
+      const { NativeBridgeClient } = loadSwarmRuntime();
+      const client = new NativeBridgeClient('http://127.0.0.1:3001');
+
+      const [appsRes, procsRes] = await Promise.all([
+        client.executeNative({
+          requestId: `apps-list-${crypto.randomBytes(6).toString('hex')}`,
+          userId,
+          capability: 'SYSTEM_CONTROL',
+          action: 'LIST_INSTALLED_APPS',
+          target: {},
+          parameters: { forceRefresh },
+          authorization: {
+            userId,
+            sessionToken,
+            approvalToken: mintApprovalTokenForMain(bridgeApprovalSecret, {
+              userId,
+              capability: 'SYSTEM_CONTROL',
+              action: 'LIST_INSTALLED_APPS',
+              target: {},
+              parameters: { forceRefresh },
+            }),
+            approvedBy: 'electron-main-read-only',
+          },
+        }),
+        client.executeNative({
+          requestId: `apps-procs-${crypto.randomBytes(6).toString('hex')}`,
+          userId,
+          capability: 'SYSTEM_CONTROL',
+          action: 'LIST_PROCESSES',
+          target: {},
+          parameters: {},
+          authorization: {
+            userId,
+            sessionToken,
+            approvalToken: mintApprovalTokenForMain(bridgeApprovalSecret, {
+              userId,
+              capability: 'SYSTEM_CONTROL',
+              action: 'LIST_PROCESSES',
+              target: {},
+              parameters: {},
+            }),
+            approvedBy: 'electron-main-read-only',
+          },
+        }),
+      ]);
+
+      return {
+        ok: appsRes.status === 'COMPLETED',
+        installedApps: Array.isArray(appsRes.resultData?.installedApps)
+          ? appsRes.resultData?.installedApps
+          : [],
+        partial: Boolean(appsRes.resultData?.installedAppsPartial),
+        failedHives: Array.isArray(appsRes.resultData?.installedAppsFailedHives)
+          ? appsRes.resultData?.installedAppsFailedHives
+          : [],
+        completedHives: Array.isArray(appsRes.resultData?.installedAppsCompletedHives)
+          ? appsRes.resultData?.installedAppsCompletedHives
+          : [],
+        runningProcesses: Array.isArray(procsRes.resultData?.processDetails)
+          ? procsRes.resultData?.processDetails
+          : [],
+        error: appsRes.status === 'COMPLETED' ? undefined : appsRes.errorReason || 'APP_DISCOVERY_FAILED',
+      };
+    } catch {
+      return { ok: false, error: 'APP_DISCOVERY_FAILED', installedApps: [], runningProcesses: [] };
+    }
+  });
+
+  ipcMain.handle('nova:apps:launch', async (event, rawPayload: unknown) => {
+    if (!isAuthorizedSender(event)) {
+      return { ok: false, error: 'UNAUTHORIZED_SENDER' };
+    }
+    if (!rawPayload || typeof rawPayload !== 'object') {
+      return { ok: false, error: 'INVALID_LAUNCH_PAYLOAD' };
+    }
+    const p = rawPayload as Record<string, unknown>;
+    const appName = typeof p.appName === 'string' ? p.appName.trim() : '';
+    const approved = p.approved === true;
+    if (!appName || appName.length > 120) {
+      return { ok: false, error: 'INVALID_APP_NAME' };
+    }
+    if (!approved) {
+      return { ok: false, error: 'APPROVAL_REQUIRED' };
+    }
+    const launchKey = appName.toLowerCase();
+    if (activeAppLaunches.has(launchKey)) {
+      return { ok: false, error: 'LAUNCH_ALREADY_IN_PROGRESS' };
+    }
+    activeAppLaunches.add(launchKey);
+    try {
+      const started = await ensureNativeBridgeStarted();
+      if (!started || !bridgeServer || !bridgeApprovalSecret) {
+        return { ok: false, error: 'NATIVE_BRIDGE_UNAVAILABLE' };
+      }
+      const sessionToken = bridgeServer.getSessionSecret();
+      const userId = backendAuth.getStatus().usernameOrEmail || 'electron-desktop-owner';
+      const target = { rawTarget: appName };
+      const parameters: Record<string, unknown> = {};
+      const { NativeBridgeClient } = loadSwarmRuntime();
+      const client = new NativeBridgeClient('http://127.0.0.1:3001');
+      const res = await client.executeNative({
+        requestId: `app-launch-${crypto.randomBytes(6).toString('hex')}`,
+        userId,
+        capability: 'APPLICATION_CONTROL',
+        action: 'OPEN_APPLICATION',
+        target,
+        parameters,
+        authorization: {
+          userId,
+          sessionToken,
+          approvalToken: mintApprovalTokenForMain(bridgeApprovalSecret, {
+            userId,
+            capability: 'APPLICATION_CONTROL',
+            action: 'OPEN_APPLICATION',
+            target,
+            parameters,
+          }),
+          approvedBy: 'electron-main-user-approval',
+        },
+      });
+      return {
+        ok: res.status === 'COMPLETED',
+        processId: res.resultData?.processId,
+        targetPath: res.resultData?.targetPath,
+        message: res.message,
+        error: res.status === 'COMPLETED' ? undefined : res.errorReason || res.message || 'LAUNCH_FAILED',
+      };
+    } catch {
+      return { ok: false, error: 'LAUNCH_FAILED' };
+    } finally {
+      activeAppLaunches.delete(launchKey);
+    }
+  });
+
+  ipcMain.handle('nova:inference:approval', async (event, rawPayload: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, error: 'UNAUTHORIZED_SENDER' };
+    if (!backendAuth.getStatus().authenticated) return { ok: false, error: 'AUTH_REQUIRED' };
+    if (!rawPayload || typeof rawPayload !== 'object') return { ok: false, error: 'INVALID_APPROVAL_ID' };
+    const p = rawPayload as Record<string, unknown>;
+    const approvalId = typeof p.approvalId === 'string' ? p.approvalId.trim() : '';
+    const decision = p.decision === 'approve' || p.decision === 'reject' ? p.decision : null;
+    if (!approvalId || !decision) return { ok: false, error: 'INVALID_APPROVAL_PAYLOAD' };
+
+    const pending = pendingChatApprovals.get(approvalId);
+    // Single-use consumption of stored main-process approval metadata
+    pendingChatApprovals.delete(approvalId);
+
+    try {
+      const res = await backendAuth.fetchWithAuth(
+        `/api/v1/inference/approvals/${encodeURIComponent(approvalId)}/${decision}`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' } }
+      );
+      if (!res.ok) {
+        console.warn('[nova:inference:approval] backend rejected', { decision, status: res.status });
+        return { ok: false, error: `APPROVAL_HTTP_${res.status}` };
+      }
+
+      if (decision === 'reject') {
+        console.info('[nova:inference:approval] rejected cleanly (no native execution)');
+        return { ok: true, decision: 'reject' };
+      }
+
+      // Execute approved allowlisted system_control action once via Electron's private NativeBridgeServer
+      if (
+        pending &&
+        pending.toolName === 'system_control' &&
+        ALLOWLISTED_CHAT_SYSTEM_ACTIONS.has(pending.action) &&
+        Date.now() - pending.createdAtMs <= 300_000
+      ) {
+        const started = await ensureNativeBridgeStarted();
+        if (!started || !bridgeServer || !bridgeApprovalSecret) {
+          return { ok: false, error: 'NATIVE_BRIDGE_UNAVAILABLE' };
+        }
+        const sessionToken = bridgeServer.getSessionSecret();
+        if (!sessionToken) {
+          return { ok: false, error: 'MISSING_BRIDGE_SESSION' };
+        }
+        const approvalToken = mintApprovalTokenForMain(bridgeApprovalSecret, {
+          userId: pending.userId,
+          capability: 'SYSTEM_CONTROL',
+          action: pending.action,
+          target: {},
+          parameters: pending.parameters,
+        });
+        const requestId = `chat-appr-${crypto.randomBytes(6).toString('hex')}`;
+        const tNative = Date.now();
+        const { NativeBridgeClient } = loadSwarmRuntime();
+        const client = new NativeBridgeClient('http://127.0.0.1:3001');
+        const nativeRes = await client.executeNative({
+          requestId,
+          userId: pending.userId,
+          capability: 'SYSTEM_CONTROL',
+          action: pending.action,
+          target: {},
+          parameters: pending.parameters,
+          authorization: {
+            userId: pending.userId,
+            sessionToken,
+            approvalToken,
+            approvedBy: 'electron-main-user-approval',
+          },
+        });
+        console.info('[nova:inference:approval] native execution completed', {
+          requestId,
+          action: pending.action,
+          status: nativeRes.status,
+          errorReason: nativeRes.errorReason,
+          elapsedMs: Date.now() - tNative,
+        });
+        return {
+          ok: nativeRes.status === 'COMPLETED',
+          decision: 'approve',
+          nativeResult: {
+            status: nativeRes.status,
+            message: nativeRes.message,
+            resultData: nativeRes.resultData,
+            errorReason: nativeRes.errorReason,
+            durationSeconds: nativeRes.durationSeconds,
+          },
+          error: nativeRes.status === 'COMPLETED' ? undefined : nativeRes.errorReason || 'NATIVE_EXECUTION_FAILED',
+        };
+      }
+
+      return { ok: true, decision: 'approve' };
+    } catch (err) {
+      console.warn('[nova:inference:approval] error', {
+        errName: err instanceof Error ? err.name : 'UnknownError',
+      });
+      return { ok: false, error: 'BACKEND_UNAVAILABLE' };
+    }
+  });
+
   ipcMain.handle('nova:swarm:get-state', (event) => {
     if (!isAuthorizedSender(event)) return { ok: false, error: 'UNAUTHORIZED_SENDER' };
     return { ok: true, ...swarmBroker.getState(), trace: recentTraceEvents };
+  });
+
+  const getRosterForRecovery = () => {
+    try {
+      const { SwarmAgentSelector } = loadSwarmRuntime();
+      if (SwarmAgentSelector) {
+        return new SwarmAgentSelector().getAvailableRoster().map((a) => ({
+          agentId: a.agentId,
+          tools: a.tools,
+          isAvailable: a.isAvailable,
+        }));
+      }
+    } catch {
+      // fall through
+    }
+    return [];
+  };
+
+  ipcMain.handle('nova:swarm:list-history', (event, rawOptions: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, error: 'UNAUTHORIZED_SENDER', runs: [] };
+    if (!historyStore?.isAvailable()) {
+      return { ok: false, error: historyStore?.getInitError() || 'HISTORY_UNAVAILABLE', runs: [] };
+    }
+    const opts =
+      rawOptions && typeof rawOptions === 'object' ? (rawOptions as Record<string, unknown>) : {};
+    const limit = typeof opts.limit === 'number' ? opts.limit : 50;
+    const status = typeof opts.status === 'string' ? opts.status : 'ALL';
+    return { ok: true, runs: historyStore.listRuns({ limit, status }) };
+  });
+
+  ipcMain.handle('nova:swarm:get-history-run', (event, rawRunId: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, error: 'UNAUTHORIZED_SENDER' };
+    if (typeof rawRunId !== 'string' || !rawRunId.trim()) {
+      return { ok: false, error: 'INVALID_RUN_ID' };
+    }
+    if (!historyStore?.isAvailable()) {
+      return { ok: false, error: historyStore?.getInitError() || 'HISTORY_UNAVAILABLE' };
+    }
+    const run = historyStore.getRun(rawRunId.trim());
+    if (!run) return { ok: false, error: 'RUN_NOT_FOUND' };
+    const recovery =
+      historyStore.assessRunRecoveryWithClaims(run.runId, getRosterForRecovery()) ??
+      assessRunRecovery(run, getRosterForRecovery());
+    return { ok: true, run, recovery };
+  });
+
+  ipcMain.handle('nova:swarm:assess-recovery', (event, rawRunId: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, error: 'UNAUTHORIZED_SENDER' };
+    if (typeof rawRunId !== 'string' || !rawRunId.trim()) {
+      return { ok: false, error: 'INVALID_RUN_ID' };
+    }
+    if (!historyStore?.isAvailable()) {
+      return { ok: false, error: historyStore?.getInitError() || 'HISTORY_UNAVAILABLE' };
+    }
+    const run = historyStore.getRun(rawRunId.trim());
+    if (!run) return { ok: false, error: 'RUN_NOT_FOUND' };
+    const recovery =
+      historyStore.assessRunRecoveryWithClaims(run.runId, getRosterForRecovery()) ??
+      assessRunRecovery(run, getRosterForRecovery());
+    return { ok: true, recovery };
+  });
+
+  ipcMain.handle('nova:swarm:list-recovery-claims', (event, rawOptions: unknown) => {
+    if (!isAuthorizedSender(event)) {
+      return { ok: false, error: 'UNAUTHORIZED_SENDER', claims: [] };
+    }
+    if (!historyStore?.isAvailable()) {
+      return { ok: false, error: historyStore?.getInitError() || 'HISTORY_UNAVAILABLE', claims: [] };
+    }
+    const opts =
+      rawOptions && typeof rawOptions === 'object' ? (rawOptions as Record<string, unknown>) : {};
+    const unresolvedOnly = opts.unresolvedOnly === true;
+    const staleThresholdMs =
+      typeof opts.staleThresholdMs === 'number' && Number.isFinite(opts.staleThresholdMs)
+        ? opts.staleThresholdMs
+        : undefined;
+    return { ok: true, claims: historyStore.listRecoveryClaims({ unresolvedOnly, staleThresholdMs }) };
+  });
+
+  ipcMain.handle('nova:swarm:reconcile-claim', (event, rawPayload: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, error: 'UNAUTHORIZED_SENDER' };
+    if (!historyStore?.isAvailable()) {
+      return { ok: false, error: historyStore?.getInitError() || 'HISTORY_UNAVAILABLE' };
+    }
+    if (!rawPayload || typeof rawPayload !== 'object') {
+      return { ok: false, error: 'INVALID_RECONCILIATION_PAYLOAD' };
+    }
+    const p = rawPayload as Record<string, unknown>;
+    if (
+      typeof p.runId !== 'string' ||
+      typeof p.taskId !== 'string' ||
+      typeof p.claimId !== 'string' ||
+      typeof p.expectedStatus !== 'string' ||
+      typeof p.expectedUpdatedAt !== 'string' ||
+      typeof p.outcome !== 'string' ||
+      typeof p.reason !== 'string' ||
+      typeof p.evidenceRef !== 'string' ||
+      p.confirmed !== true
+    ) {
+      return { ok: false, error: 'INVALID_OR_UNCONFIRMED_RECONCILIATION' };
+    }
+    return historyStore.reconcileRecoveryClaim({
+      runId: p.runId,
+      taskId: p.taskId,
+      claimId: p.claimId,
+      expectedStatus: p.expectedStatus,
+      expectedUpdatedAt: p.expectedUpdatedAt,
+      outcome: p.outcome as ReconciliationOutcome,
+      reason: p.reason,
+      evidenceRef: p.evidenceRef,
+      confirmed: true,
+    });
   });
 
   ipcMain.handle('nova:swarm:start', async (event, goal: unknown) => {
@@ -345,18 +890,13 @@ function registerIpcHandlers(): void {
     const started = swarmBroker.startRun(goal);
     if (!started.ok || !started.runId) return started;
     const runId = started.runId;
+    historyStore?.saveRunStart({ runId, goal: goal.trim() });
 
-    const { NativeBridgeServer, SwarmOrchestrator, SwarmMemoryBridge } = loadSwarmRuntime();
-    if (!bridgeServer) {
-      bridgeApprovalSecret = crypto.randomBytes(32).toString('hex');
-      bridgeServer = new NativeBridgeServer({ approvalSecret: bridgeApprovalSecret });
-    }
-    if (!bridgeStarted) {
-      bridgeStarted = await bridgeServer.start(3001);
-      if (!bridgeStarted) {
-        swarmBroker.finishRun('FAILED');
-        return { ok: false, runId, error: 'NATIVE_BRIDGE_START_FAILED' };
-      }
+    const { SwarmOrchestrator, SwarmMemoryBridge } = loadSwarmRuntime();
+    const okBridge = await ensureNativeBridgeStarted();
+    if (!okBridge) {
+      swarmBroker.finishRun('FAILED');
+      return { ok: false, runId, error: 'NATIVE_BRIDGE_START_FAILED' };
     }
 
     const memoryBridge = backendAuth.getStatus().authenticated
@@ -477,6 +1017,77 @@ function registerIpcHandlers(): void {
           handoffCount: Array.isArray(res.handoffs) ? res.handoffs.length : 0,
           timestamp: new Date().toISOString(),
         });
+
+        const traceItems = Array.isArray(res.trace) ? res.trace : [];
+        const taskMap = new Map<string, PersistedSwarmTaskSummary>();
+        for (const tr of traceItems) {
+          if (!tr.taskId) continue;
+          const existing = taskMap.get(tr.taskId) ?? {
+            taskId: tr.taskId,
+            title: tr.taskId,
+            assignedAgentId: tr.agentId || '',
+            assignedAgentName: tr.agentId || '',
+            toolName: typeof tr.metadata?.toolName === 'string' ? tr.metadata.toolName : undefined,
+            dependencies: Array.isArray(tr.metadata?.dependencies)
+              ? (tr.metadata.dependencies as string[])
+              : [],
+            state: 'WAITING',
+            sideEffecting: isSideEffectingTool(
+              typeof tr.metadata?.toolName === 'string' ? tr.metadata.toolName : undefined
+            ),
+          };
+          if (tr.eventType === 'AGENT_ASSIGNED') {
+            existing.assignedAgentId = tr.agentId || existing.assignedAgentId;
+            if (typeof tr.metadata?.toolName === 'string') {
+              existing.toolName = tr.metadata.toolName;
+              existing.sideEffecting = isSideEffectingTool(tr.metadata.toolName);
+            }
+            if (Array.isArray(tr.metadata?.dependencies)) {
+              existing.dependencies = tr.metadata.dependencies as string[];
+            }
+          } else if (tr.eventType === 'VERIFICATION_RESULT') {
+            existing.verificationStatus =
+              typeof tr.metadata?.verificationStatus === 'string'
+                ? tr.metadata.verificationStatus
+                : undefined;
+          } else if (tr.eventType === 'TASK_COMPLETED') {
+            existing.state = 'COMPLETED';
+          } else if (tr.eventType === 'TASK_FAILED' || tr.eventType === 'TASK_TIMEOUT' || tr.eventType === 'TASK_BLOCKED') {
+            existing.state = 'FAILED';
+            if (typeof tr.metadata?.errorReason === 'string') {
+              existing.errorReason = tr.metadata.errorReason;
+            }
+          } else if (tr.eventType === 'TASK_CANCELLED') {
+            existing.state = 'CANCELLED';
+            existing.errorReason = 'RUN_CANCELLED';
+          }
+          taskMap.set(tr.taskId, existing);
+        }
+        const persistedTasks = Array.from(taskMap.values());
+        const tasksCompleted = persistedTasks.filter((t) => t.state === 'COMPLETED').length;
+        const finalStatus: PersistedSwarmRunStatus =
+          res.status === 'COMPLETED'
+            ? 'COMPLETED'
+            : res.status === 'CANCELLED'
+              ? 'CANCELLED'
+              : 'FAILED';
+        historyStore?.finalizeRun({
+          runId,
+          swarmId: res.swarmId,
+          missionId: res.missionId,
+          goal: goal.trim(),
+          status: finalStatus,
+          durationSeconds: res.durationSeconds,
+          tasksCompleted,
+          totalTasks: persistedTasks.length,
+          executionWaves: res.executionWaves ?? [],
+          tasks: persistedTasks,
+          handoffs: res.handoffs ?? [],
+          trace: traceItems,
+          summary: res.summary,
+          failureReason: finalStatus === 'FAILED' ? res.summary : undefined,
+        });
+
         swarmBroker.finishRun(res.status === 'COMPLETED' ? 'COMPLETED' : 'FAILED');
       })
       .catch(() => {
@@ -486,6 +1097,14 @@ function registerIpcHandlers(): void {
           runId,
           status: 'FAILED',
           message: 'Swarm execution failed in main process.',
+        });
+        historyStore?.finalizeRun({
+          runId,
+          goal: goal.trim(),
+          status: 'FAILED',
+          tasksCompleted: 0,
+          totalTasks: 0,
+          failureReason: 'MAIN_PROCESS_EXCEPTION',
         });
         swarmBroker.finishRun('FAILED');
       })
@@ -534,7 +1153,25 @@ app.whenReady().then(() => {
   );
   shortcutManager.loadConfig();
 
+  historyStore = new SwarmHistoryStore();
+  if (historyStore.isAvailable()) {
+    try {
+      const { SwarmAgentSelector } = loadSwarmRuntime();
+      const roster = SwarmAgentSelector
+        ? new SwarmAgentSelector().getAvailableRoster().map((a) => ({
+            agentId: a.agentId,
+            tools: a.tools,
+            isAvailable: a.isAvailable,
+          }))
+        : undefined;
+      historyStore.markInterruptedRuns(roster);
+    } catch {
+      historyStore.markInterruptedRuns();
+    }
+  }
+
   registerIpcHandlers();
+  void ensureNativeBridgeStarted();
   mainWindow = createMainWindow();
   shortcutManager.registerCurrent();
 
@@ -552,6 +1189,8 @@ app.on('will-quit', () => {
     companionWindow = null;
   }
   activeOrchestrator?.cancelSwarm();
+  historyStore?.dispose();
+  historyStore = null;
   swarmBroker.dispose();
   if (bridgeServer) {
     void bridgeServer.stop();

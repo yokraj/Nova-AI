@@ -9,12 +9,15 @@ interface RequireAuthProps {
 
 type AuthCheckState = 'checking' | 'authenticated' | 'unauthenticated';
 
+const AUTH_CHECK_TIMEOUT_MS = 3000;
+
 export const RequireAuth: React.FC<RequireAuthProps> = ({ children }) => {
   const location = useLocation();
   const isElectron = Boolean(window.novaDesktop?.getAuthStatus);
   const [checkState, setCheckState] = useState<AuthCheckState>(
     isElectron ? 'checking' : 'authenticated'
   );
+  const [authError, setAuthError] = useState<string | null>(null);
   const [authTick, setAuthTick] = useState(0);
 
   useEffect(() => {
@@ -33,10 +36,31 @@ export const RequireAuth: React.FC<RequireAuthProps> = ({ children }) => {
     }
 
     let active = true;
-    void window.novaDesktop
-      .getAuthStatus()
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (!active || settled) return;
+      settled = true;
+      useAuthStore.getState().logout();
+      setAuthError('Authentication check timed out. Please sign in or verify the desktop runtime.');
+      setCheckState('unauthenticated');
+    }, AUTH_CHECK_TIMEOUT_MS);
+
+    let statusPromise: Promise<{ authenticated: boolean; usernameOrEmail?: string }>;
+    try {
+      statusPromise = Promise.resolve(window.novaDesktop.getAuthStatus());
+    } catch {
+      window.clearTimeout(timer);
+      useAuthStore.getState().logout();
+      setAuthError('Unable to reach desktop authentication service. Please sign in again.');
+      setCheckState('unauthenticated');
+      return;
+    }
+
+    void statusPromise
       .then((res) => {
-        if (!active) return;
+        if (!active || settled) return;
+        settled = true;
+        window.clearTimeout(timer);
         if (res?.authenticated) {
           const identity = res.usernameOrEmail || 'Nova User';
           useAuthStore.getState().login({
@@ -45,20 +69,26 @@ export const RequireAuth: React.FC<RequireAuthProps> = ({ children }) => {
             email: identity.includes('@') ? identity : '',
             role: 'user',
           });
+          setAuthError(null);
           setCheckState('authenticated');
         } else {
           useAuthStore.getState().logout();
+          setAuthError(null);
           setCheckState('unauthenticated');
         }
       })
       .catch(() => {
-        if (!active) return;
+        if (!active || settled) return;
+        settled = true;
+        window.clearTimeout(timer);
         useAuthStore.getState().logout();
+        setAuthError('Unable to verify session status. Please sign in again.');
         setCheckState('unauthenticated');
       });
 
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
   }, [isElectron, location.pathname, authTick]);
 
@@ -74,7 +104,13 @@ export const RequireAuth: React.FC<RequireAuthProps> = ({ children }) => {
   }
 
   if (checkState === 'unauthenticated') {
-    return <Navigate to="/auth" replace state={{ from: location.pathname }} />;
+    return (
+      <Navigate
+        to="/auth"
+        replace
+        state={{ from: location.pathname, ...(authError ? { authError } : {}) }}
+      />
+    );
   }
 
   return children;
