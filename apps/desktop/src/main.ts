@@ -262,6 +262,8 @@ function createMainWindow(): BrowserWindow {
   return win;
 }
 
+let cancelAllInferenceStreams: () => void = () => {};
+
 function registerIpcHandlers(): void {
   ipcMain.handle('nova:shortcut:get-config', () => {
     return shortcutManager?.getConfig() ?? null;
@@ -415,6 +417,49 @@ function registerIpcHandlers(): void {
     return backendAuth.logout();
   });
 
+  const activeInferenceStreams = new Map<string, AbortController>();
+  cancelAllInferenceStreams = () => {
+    for (const [id, ctrl] of activeInferenceStreams.entries()) {
+      ctrl.abort();
+      activeInferenceStreams.delete(id);
+    }
+  };
+  const capturePendingChatApprovals = (
+    toolCalls: unknown[],
+    userId: string
+  ) => {
+    for (const tc of toolCalls) {
+      if (tc && typeof tc === 'object') {
+        const rec = tc as Record<string, unknown>;
+        if (rec.requires_approval === true && typeof rec.approval_id === 'string') {
+          const args =
+            rec.arguments && typeof rec.arguments === 'object'
+              ? (rec.arguments as Record<string, unknown>)
+              : {};
+          const action = typeof args.action === 'string' ? args.action.toUpperCase().trim() : '';
+          const appName =
+            typeof args.app_name === 'string' && args.app_name.trim()
+              ? args.app_name.trim()
+              : typeof args.appName === 'string' && args.appName.trim()
+                ? args.appName.trim()
+                : undefined;
+          const params =
+            args.parameters && typeof args.parameters === 'object'
+              ? (args.parameters as Record<string, unknown>)
+              : {};
+          pendingChatApprovals.set(rec.approval_id, {
+            toolName: typeof rec.tool_name === 'string' ? rec.tool_name : '',
+            action,
+            appName,
+            parameters: params,
+            userId: userId || 'authenticated-user',
+            createdAtMs: Date.now(),
+          });
+        }
+      }
+    }
+  };
+
   ipcMain.handle('nova:inference:chat', async (event, rawPayload: unknown) => {
     const authStatus = backendAuth.getStatus();
     const hasAccessToken = Boolean(backendAuth.getAccessToken());
@@ -485,36 +530,7 @@ function registerIpcHandlers(): void {
       const data = (await res.json()) as Record<string, unknown>;
       // Capture pending approval metadata inside main-process memory so renderer cannot tamper with args
       const toolCalls = Array.isArray(data.tool_calls) ? data.tool_calls : [];
-      for (const tc of toolCalls) {
-        if (tc && typeof tc === 'object') {
-          const rec = tc as Record<string, unknown>;
-          if (rec.requires_approval === true && typeof rec.approval_id === 'string') {
-            const args =
-              rec.arguments && typeof rec.arguments === 'object'
-                ? (rec.arguments as Record<string, unknown>)
-                : {};
-            const action = typeof args.action === 'string' ? args.action.toUpperCase().trim() : '';
-            const appName =
-              typeof args.app_name === 'string' && args.app_name.trim()
-                ? args.app_name.trim()
-                : typeof args.appName === 'string' && args.appName.trim()
-                  ? args.appName.trim()
-                  : undefined;
-            const params =
-              args.parameters && typeof args.parameters === 'object'
-                ? (args.parameters as Record<string, unknown>)
-                : {};
-            pendingChatApprovals.set(rec.approval_id, {
-              toolName: typeof rec.tool_name === 'string' ? rec.tool_name : '',
-              action,
-              appName,
-              parameters: params,
-              userId: authStatus.usernameOrEmail || 'authenticated-user',
-              createdAtMs: Date.now(),
-            });
-          }
-        }
-      }
+      capturePendingChatApprovals(toolCalls, authStatus.usernameOrEmail || 'authenticated-user');
       console.info('[nova:inference:chat] backend ok', {
         status: res.status,
         elapsedMs,
@@ -541,6 +557,241 @@ function registerIpcHandlers(): void {
       });
       return { ok: false, status: statusCode, error: errorCode };
     }
+  });
+
+  ipcMain.handle('nova:inference:stream-start', async (event, rawPayload: unknown) => {
+    const authStatus = backendAuth.getStatus();
+    const hasAccessToken = Boolean(backendAuth.getAccessToken());
+    if (!isAuthorizedSender(event)) {
+      return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    }
+    if (!authStatus.authenticated || !hasAccessToken) {
+      return { ok: false, status: 401, error: 'AUTH_REQUIRED' };
+    }
+    if (!rawPayload || typeof rawPayload !== 'object') {
+      return { ok: false, status: 400, error: 'INVALID_PROMPT' };
+    }
+    const p = rawPayload as Record<string, unknown>;
+    const prompt = typeof p.prompt === 'string' ? p.prompt.trim() : '';
+    if (!prompt) {
+      return { ok: false, status: 400, error: 'INVALID_PROMPT' };
+    }
+    const conversationId = typeof p.conversationId === 'string' ? p.conversationId : undefined;
+    const streamId =
+      typeof p.streamId === 'string' && p.streamId.trim().length > 0 && p.streamId.length <= 128
+        ? p.streamId.trim()
+        : `stream_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+    // Cancel any existing stream sharing the same ID
+    const existingCtrl = activeInferenceStreams.get(streamId);
+    if (existingCtrl) {
+      existingCtrl.abort();
+      activeInferenceStreams.delete(streamId);
+    }
+
+    const safeMessages = Array.isArray(p.messages)
+      ? p.messages
+          .filter(
+            (m): m is { role: string; content: string } =>
+              Boolean(m) &&
+              typeof m === 'object' &&
+              typeof (m as Record<string, unknown>).role === 'string' &&
+              typeof (m as Record<string, unknown>).content === 'string'
+          )
+          .map((m) => ({ role: m.role, content: m.content }))
+      : undefined;
+
+    const controller = new AbortController();
+    activeInferenceStreams.set(streamId, controller);
+
+    const emitStreamEvent = (payload: Record<string, unknown>) => {
+      if (mainWindow && !mainWindow.isDestroyed() && !event.sender.isDestroyed()) {
+        event.sender.send('nova:inference:stream-event', {
+          streamId,
+          conversationId,
+          ...payload,
+        });
+      }
+    };
+
+    try {
+      const res = await backendAuth.fetchWithAuth(
+        '/api/v1/inference/stream',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            'X-Nova-Stream-Format': 'json',
+          },
+          body: JSON.stringify({
+            prompt,
+            model: typeof p.model === 'string' ? p.model : 'qwen3:8b',
+            messages: safeMessages && safeMessages.length > 0 ? safeMessages : undefined,
+            conversation_id: conversationId,
+            tools_enabled: true,
+            use_deterministic_tools: true,
+            stream: true,
+            approval_token: typeof p.approvalToken === 'string' ? p.approvalToken : undefined,
+          }),
+        },
+        { timeoutMs: 120_000, signal: controller.signal }
+      );
+
+      if (!res.ok) {
+        let detail = `BACKEND_HTTP_${res.status}`;
+        if (res.status === 401) detail = 'AUTH_REQUIRED';
+        else if (res.status === 403) detail = 'PERMISSION_DENIED';
+        emitStreamEvent({ type: 'error', error: detail, message: detail });
+        return { ok: false, status: res.status, error: detail, streamId };
+      }
+      if (!res.body) {
+        emitStreamEvent({ type: 'error', error: 'STREAM_BODY_EMPTY', message: 'Empty stream response.' });
+        return { ok: false, status: 502, error: 'STREAM_BODY_EMPTY', streamId };
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let currentEvent = '';
+      let sawTerminal = false;
+      let terminalApproval: Record<string, unknown> | undefined;
+      let accumulatedText = '';
+      let terminalStatus: string | undefined;
+      let terminalError: string | undefined;
+
+      const handleBlock = (block: string) => {
+        if (!block.trim()) return;
+        let evName = currentEvent || 'token';
+        const dataLines: string[] = [];
+        for (const rawLine of block.split(/\r?\n/)) {
+          if (rawLine.startsWith('event:')) {
+            evName = rawLine.slice(6).trim();
+          } else if (rawLine.startsWith('data:')) {
+            dataLines.push(rawLine.startsWith('data: ') ? rawLine.slice(6) : rawLine.slice(5));
+          }
+        }
+        currentEvent = '';
+        const rawData = dataLines.join('\n').trim();
+        if (!rawData) return;
+
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawData) as Record<string, unknown>;
+        } catch {
+          // Plain-text fallback compatibility
+          emitStreamEvent({ type: 'token', text: rawData });
+          return;
+        }
+        const type = typeof parsed.type === 'string' ? parsed.type : evName;
+        if (type === 'token' && typeof parsed.text === 'string' && parsed.text) {
+          accumulatedText += parsed.text;
+        }
+        if (type === 'approval') {
+          const calls = Array.isArray(parsed.tool_calls)
+            ? parsed.tool_calls
+            : parsed.approval
+              ? [parsed.approval]
+              : [];
+          capturePendingChatApprovals(calls, authStatus.usernameOrEmail || 'authenticated-user');
+          if (parsed.approval && typeof parsed.approval === 'object') {
+            terminalApproval = parsed.approval as Record<string, unknown>;
+          } else if (calls.length > 0 && calls[0] && typeof calls[0] === 'object') {
+            terminalApproval = calls[0] as Record<string, unknown>;
+          }
+        }
+        if (type === 'done') {
+          sawTerminal = true;
+          terminalStatus =
+            typeof parsed.execution_status === 'string' ? parsed.execution_status : 'COMPLETE';
+        } else if (type === 'cancelled') {
+          sawTerminal = true;
+          terminalStatus = 'CANCELLED';
+        } else if (type === 'error') {
+          sawTerminal = true;
+          terminalStatus = 'ERROR';
+          terminalError = typeof parsed.error === 'string' ? parsed.error : 'STREAM_ERROR';
+        }
+        emitStreamEvent({ ...parsed, type });
+      };
+
+      while (true) {
+        if (controller.signal.aborted) {
+          await reader.cancel().catch(() => {});
+          if (!sawTerminal) {
+            emitStreamEvent({ type: 'cancelled', is_final: true });
+            sawTerminal = true;
+          }
+          break;
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sepIdx = buffer.indexOf('\n\n');
+        while (sepIdx !== -1) {
+          const block = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          handleBlock(block);
+          sepIdx = buffer.indexOf('\n\n');
+        }
+      }
+      if (buffer.trim()) {
+        handleBlock(buffer);
+      }
+      if (controller.signal.aborted && !sawTerminal) {
+        emitStreamEvent({ type: 'cancelled', is_final: true });
+      }
+      return {
+        ok: true,
+        status: 200,
+        streamId,
+        cancelled: controller.signal.aborted || terminalStatus === 'CANCELLED',
+        terminalApproval,
+        terminalContent: accumulatedText || undefined,
+        terminalStatus,
+        terminalError,
+      };
+    } catch (err) {
+      const errName = err instanceof Error ? err.name : 'UnknownError';
+      if (controller.signal.aborted) {
+        emitStreamEvent({ type: 'cancelled', is_final: true });
+        return { ok: true, status: 200, streamId, cancelled: true };
+      }
+      const errMsg = err instanceof Error ? err.message : '';
+      const errorCode =
+        errMsg === 'NOT_AUTHENTICATED'
+          ? 'AUTH_REQUIRED'
+          : errName === 'AbortError'
+            ? 'BACKEND_TIMEOUT'
+            : 'BACKEND_UNAVAILABLE';
+      const statusCode =
+        errorCode === 'AUTH_REQUIRED' ? 401 : errorCode === 'BACKEND_TIMEOUT' ? 504 : 503;
+      emitStreamEvent({ type: 'error', error: errorCode, message: errorCode, is_final: true });
+      return { ok: false, status: statusCode, error: errorCode, streamId };
+    } finally {
+      if (activeInferenceStreams.get(streamId) === controller) {
+        activeInferenceStreams.delete(streamId);
+      }
+    }
+  });
+
+  ipcMain.handle('nova:inference:stream-cancel', (event, rawStreamId: unknown) => {
+    if (!isAuthorizedSender(event)) {
+      return { ok: false, error: 'UNAUTHORIZED_SENDER' };
+    }
+    if (typeof rawStreamId === 'string' && rawStreamId.trim()) {
+      const ctrl = activeInferenceStreams.get(rawStreamId.trim());
+      if (ctrl) {
+        ctrl.abort();
+        activeInferenceStreams.delete(rawStreamId.trim());
+      }
+      return { ok: true };
+    }
+    for (const [id, ctrl] of activeInferenceStreams.entries()) {
+      ctrl.abort();
+      activeInferenceStreams.delete(id);
+    }
+    return { ok: true };
   });
 
   ipcMain.handle('nova:apps:list', async (event, rawOptions: unknown) => {
@@ -716,6 +967,62 @@ function registerIpcHandlers(): void {
       if (decision === 'reject') {
         console.info('[nova:inference:approval] rejected cleanly (no native execution)');
         return { ok: true, decision: 'reject' };
+      }
+
+      // Execute approved backend filesystem mutation (create_file / file_operation) strictly on FastAPI
+      // Never executes filesystem tools in Electron and never forwards renderer-supplied arguments.
+      if (
+        pending &&
+        (pending.toolName === 'create_file' || pending.toolName === 'file_operation') &&
+        Date.now() - pending.createdAtMs <= 300_000
+      ) {
+        const execRes = await backendAuth.fetchWithAuth(
+          `/api/v1/inference/approvals/${encodeURIComponent(approvalId)}/execute`,
+          { method: 'POST', headers: { 'Content-Type': 'application/json' } }
+        );
+        const execData = (await execRes.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!execRes.ok || execData?.status !== 'COMPLETED') {
+          const errCode =
+            typeof execData?.error === 'string'
+              ? execData.error
+              : `BACKEND_EXEC_HTTP_${execRes.status}`;
+          console.warn('[nova:inference:approval] backend file execution failed', {
+            toolName: pending.toolName,
+            status: execRes.status,
+            error: errCode,
+          });
+          return {
+            ok: false,
+            decision: 'approve',
+            error: errCode,
+            nativeResult: {
+              status: 'FAILED',
+              message: errCode,
+            },
+          };
+        }
+        const out =
+          execData.output && typeof execData.output === 'object'
+            ? (execData.output as Record<string, unknown>)
+            : {};
+        console.info('[nova:inference:approval] backend file execution completed', {
+          toolName: pending.toolName,
+          verified: Boolean(execData.verified),
+        });
+        return {
+          ok: true,
+          decision: 'approve',
+          nativeResult: {
+            status: 'COMPLETED',
+            message:
+              typeof execData.verification_details === 'string' && execData.verification_details
+                ? `Verified ${pending.toolName}: ${execData.verification_details}`
+                : `Verified ${pending.toolName} completed.`,
+            resultData: out,
+            durationSeconds:
+              typeof execData.duration_seconds === 'number' ? execData.duration_seconds : undefined,
+          },
+        };
       }
 
       // Execute approved allowlisted open_application action once via Electron's private NativeBridgeServer
@@ -1253,6 +1560,131 @@ function registerIpcHandlers(): void {
       approved: p.approved,
     });
   });
+
+  // ===========================================================================
+  // V1.6.1 Authenticated Conversation Persistence IPC (BackendAuthManager only)
+  // ===========================================================================
+  const CONV_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const invokeConvApi = async (apiPath: string, init?: RequestInit) => {
+    if (!backendAuth.getStatus().authenticated) {
+      return { ok: false, status: 401, error: 'UNAUTHENTICATED' };
+    }
+    try {
+      const res = await backendAuth.fetchWithAuth(apiPath, init);
+      if (res.status === 204) {
+        return { ok: true, status: 204 };
+      }
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        return { ok: false, status: res.status, error: `HTTP_${res.status}` };
+      }
+      return { ok: true, status: res.status, data };
+    } catch {
+      return { ok: false, status: 0, error: 'BACKEND_UNAVAILABLE' };
+    }
+  };
+
+  ipcMain.handle('nova:conversations:list', async (event, options?: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    let limit = 50;
+    let offset = 0;
+    if (options && typeof options === 'object') {
+      const opts = options as Record<string, unknown>;
+      if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) {
+        limit = Math.max(1, Math.min(100, Math.floor(opts.limit)));
+      }
+      if (typeof opts.offset === 'number' && Number.isFinite(opts.offset)) {
+        offset = Math.max(0, Math.floor(opts.offset));
+      }
+    }
+    return invokeConvApi(`/api/v1/conversations?limit=${limit}&offset=${offset}`, { method: 'GET' });
+  });
+
+  ipcMain.handle('nova:conversations:search', async (event, payload?: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, status: 400, error: 'INVALID_QUERY' };
+    }
+    const p = payload as Record<string, unknown>;
+    const q = typeof p.query === 'string' ? p.query.trim().slice(0, 200) : '';
+    if (!q) return { ok: true, status: 200, data: [] };
+    const limit =
+      typeof p.limit === 'number' && Number.isFinite(p.limit)
+        ? Math.max(1, Math.min(50, Math.floor(p.limit)))
+        : 20;
+    return invokeConvApi(
+      `/api/v1/conversations/search?q=${encodeURIComponent(q)}&limit=${limit}`,
+      { method: 'GET' }
+    );
+  });
+
+  ipcMain.handle('nova:conversations:create', async (event, payload: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    const title =
+      payload && typeof payload === 'object' && typeof (payload as Record<string, unknown>).title === 'string'
+        ? ((payload as Record<string, unknown>).title as string).trim().slice(0, 255)
+        : '';
+    if (!title) return { ok: false, status: 400, error: 'INVALID_TITLE' };
+    return invokeConvApi('/api/v1/conversations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+  });
+
+  ipcMain.handle('nova:conversations:get-messages', async (event, conversationId: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    if (typeof conversationId !== 'string' || !CONV_UUID_RE.test(conversationId)) {
+      return { ok: false, status: 400, error: 'INVALID_CONVERSATION_ID' };
+    }
+    return invokeConvApi(`/api/v1/conversations/${conversationId}/messages?limit=100&offset=0`, {
+      method: 'GET',
+    });
+  });
+
+  ipcMain.handle('nova:conversations:add-message', async (event, payload: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    if (!payload || typeof payload !== 'object') return { ok: false, status: 400, error: 'INVALID_PAYLOAD' };
+    const p = payload as Record<string, unknown>;
+    const conversationId = typeof p.conversationId === 'string' ? p.conversationId : '';
+    const role = typeof p.role === 'string' ? p.role.trim().toLowerCase() : '';
+    const content = typeof p.content === 'string' ? p.content : '';
+    if (!CONV_UUID_RE.test(conversationId)) {
+      return { ok: false, status: 400, error: 'INVALID_CONVERSATION_ID' };
+    }
+    if (!['user', 'assistant', 'system'].includes(role) || !content.trim()) {
+      return { ok: false, status: 400, error: 'INVALID_MESSAGE' };
+    }
+    return invokeConvApi(`/api/v1/conversations/${conversationId}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role, content }),
+    });
+  });
+
+  ipcMain.handle('nova:conversations:rename', async (event, payload: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    if (!payload || typeof payload !== 'object') return { ok: false, status: 400, error: 'INVALID_PAYLOAD' };
+    const p = payload as Record<string, unknown>;
+    const conversationId = typeof p.conversationId === 'string' ? p.conversationId : '';
+    const title = typeof p.title === 'string' ? p.title.trim().slice(0, 255) : '';
+    if (!CONV_UUID_RE.test(conversationId) || !title) {
+      return { ok: false, status: 400, error: 'INVALID_RENAME_PAYLOAD' };
+    }
+    return invokeConvApi(`/api/v1/conversations/${conversationId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+  });
+
+  ipcMain.handle('nova:conversations:delete', async (event, conversationId: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    if (typeof conversationId !== 'string' || !CONV_UUID_RE.test(conversationId)) {
+      return { ok: false, status: 400, error: 'INVALID_CONVERSATION_ID' };
+    }
+    return invokeConvApi(`/api/v1/conversations/${conversationId}`, { method: 'DELETE' });
+  });
 }
 
 app.whenReady().then(() => {
@@ -1294,6 +1726,7 @@ app.whenReady().then(() => {
 });
 
 app.on('will-quit', () => {
+  cancelAllInferenceStreams();
   backendAuth.dispose();
   if (companionWindow && !companionWindow.isDestroyed()) {
     companionWindow.destroy();

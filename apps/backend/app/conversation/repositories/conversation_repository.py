@@ -51,7 +51,7 @@ class ConversationRepository(IConversationRepository):
         """
         stmt = select(Conversation).where(Conversation.id == conversation_id)
         result = await self.session.execute(stmt)
-        return result.scalar_or_none()
+        return result.scalar_one_or_none()
 
     async def list_by_user(self, user_id: uuid.UUID) -> List[Conversation]:
         """Retrieves all active conversation records associated with user.

@@ -249,3 +249,47 @@ test('BackendAuthManager register validates input, succeeds cleanly, and maps du
   assert.equal(dup.ok, false);
   assert.equal(dup.error, 'ACCOUNT_EXISTS');
 });
+
+test('BackendAuthManager fetchWithAuth honors external AbortSignal without refreshing', async () => {
+  let refreshCount = 0;
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/api/v1/auth/login')) {
+      return new Response(
+        JSON.stringify({ access_token: 'acc-1', refresh_token: 'ref-1' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/api/v1/auth/refresh')) {
+      refreshCount += 1;
+      return new Response(
+        JSON.stringify({ access_token: 'acc-2', refresh_token: 'ref-2' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      const sig = init?.signal;
+      if (sig?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        reject(err);
+        return;
+      }
+      sig?.addEventListener('abort', () => {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    });
+  }) as typeof fetch;
+
+  const mgr = new BackendAuthManager({ baseUrl: 'http://127.0.0.1:8000', fetchFn: mockFetch, timeoutMs: 5000 });
+  const loggedIn = await mgr.login('user@example.com', 'password123');
+  assert.equal(loggedIn.ok, true);
+
+  const ext = new AbortController();
+  const promise = mgr.fetchWithAuth('/api/v1/inference/stream', { method: 'POST' }, { signal: ext.signal });
+  setTimeout(() => ext.abort(), 15);
+  await assert.rejects(promise, (err: Error) => err.name === 'AbortError');
+  assert.equal(refreshCount, 0);
+});

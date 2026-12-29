@@ -1,3 +1,5 @@
+import type { ActivityStep } from './activity';
+
 export type MessageRole = 'user' | 'assistant' | 'system' | 'tool' | 'agent' | 'mission' | 'approval' | 'error';
 
 export type MessageStatus = 'sending' | 'thinking' | 'streaming' | 'complete' | 'error' | 'approval_required';
@@ -69,7 +71,7 @@ export interface ApprovalRequestData {
   title: string;
   actionType: string;
   riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
-  status: 'pending' | 'approved' | 'executing' | 'executed' | 'failed' | 'rejected';
+  status: 'pending' | 'approved' | 'executing' | 'executed' | 'failed' | 'rejected' | 'expired';
   toolName?: string;
   toolAction?: string;
   toolParameters?: Record<string, unknown>;
@@ -107,4 +109,5 @@ export interface ConversationMessage {
   attachments?: AttachmentFile[];
   spokenText?: string;
   thinkingStage?: string;
+  activitySteps?: ActivityStep[];
 }

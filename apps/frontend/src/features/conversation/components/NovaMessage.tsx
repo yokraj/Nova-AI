@@ -162,8 +162,21 @@ export const NovaMessage: React.FC<NovaMessageProps> = ({
 
       {/* Unboxed Clean Assistant Message */}
       <div className="flex-1 min-w-0 space-y-2.5">
-        {message.status === 'thinking' && (
-          <ThinkingIndicator stage={message.thinkingStage || 'UNDERSTANDING'} />
+        {(message.status === 'thinking' || message.status === 'streaming') && (
+          <ThinkingIndicator
+            stage={message.thinkingStage}
+            steps={message.activitySteps}
+            isComplete={false}
+          />
+        )}
+
+        {(message.status === 'complete' || message.status === 'error') &&
+          message.activitySteps &&
+          message.activitySteps.length > 0 && (
+          <ThinkingIndicator
+            steps={message.activitySteps}
+            isComplete={true}
+          />
         )}
 
         {(!message.blocks || message.blocks.length === 0) && message.content && (

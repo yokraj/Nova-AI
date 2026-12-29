@@ -1,11 +1,51 @@
 import { APP_CONFIG } from '@/config/app.config';
 import { ResponseBlock } from '../types/message';
+import {
+  ActivityStageId,
+  ActivityStep,
+  ActivityStepStatus,
+  ACTIVITY_STAGE_LABELS,
+  buildActivityFromInferenceResponse,
+  createActivityStep,
+  mergeActivitySteps,
+} from '../types/activity';
 
 export interface StreamUpdatePayload {
   thinkingStage?: string;
   streamingContent?: string;
+  activitySteps?: ActivityStep[];
   isComplete?: boolean;
+  cancelled?: boolean;
+  failed?: boolean;
+  incomplete?: boolean;
   blocks?: ResponseBlock[];
+}
+
+/**
+ * Detects clearly truncated / incomplete model output without flagging
+ * legitimate short answers (e.g. "42", "Yes.", "Hello!").
+ */
+export function isLikelyIncompleteOutput(rawText: string): boolean {
+  const text = (rawText || '').trim();
+  if (!text) return false;
+
+  // Unclosed fenced code block
+  const fenceMatches = text.match(/```/g);
+  if (fenceMatches && fenceMatches.length % 2 === 1) return true;
+
+  // Unclosed thinking tag
+  if (text.includes('<think>') && !text.includes('</think>')) return true;
+
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  const lastLine = lines[lines.length - 1] || '';
+
+  // Dangling bold section label with no body (e.g. "**Step-by-Step Explanation**:")
+  if (/^\*\*[^*]{3,80}\*\*\s*:\s*$/.test(lastLine)) return true;
+
+  // Dangling markdown heading with no body (e.g. "### Explanation:")
+  if (/^#{1,6}\s+\S.*:\s*$/.test(lastLine)) return true;
+
+  return false;
 }
 
 function parseBlocksFromText(rawText: string): ResponseBlock[] {
@@ -79,19 +119,403 @@ export async function executeRealStreamingResponse(
     onUpdate(payload);
   };
 
-  // Stage 1: Understanding & Reasoning
+  // Stage 1: Understanding (honest user-facing label; no internal jargon)
   emitUpdate({
     thinkingStage: 'UNDERSTANDING',
-    streamingContent: 'Analyzing prompt intent...',
+    streamingContent: '',
+    activitySteps: [createActivityStep('understanding', 'understanding', 'active')],
   });
 
-  // 0. Primary Strategy in Electron Desktop: Secure Main-Process Authenticated IPC Bridge
+  // 0. Primary Strategy in Electron Desktop: Secure Main-Process Authenticated Streaming IPC
+  // JWTs never enter renderer localStorage/sessionStorage. No silent fallback to tool-less Ollama.
+  const canStreamElectron =
+    typeof window !== 'undefined' &&
+    typeof window.novaDesktop?.startInferenceStream === 'function' &&
+    typeof window.novaDesktop?.onInferenceStreamEvent === 'function';
+
+  if (canStreamElectron) {
+    if (abortSignal?.aborted) return;
+    const streamId = `s_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    let liveSteps: ActivityStep[] = [createActivityStep('understanding', 'understanding', 'active')];
+    let streamAccumulated = '';
+    let handledTerminal = false;
+    let shouldFallbackToChat = false;
+
+    const pushLiveStep = (
+      stage: string,
+      status: ActivityStepStatus,
+      detail?: string
+    ) => {
+      if (!(stage in ACTIVITY_STAGE_LABELS)) return;
+      const typedStage = stage as ActivityStageId;
+      liveSteps = mergeActivitySteps(liveSteps, [
+        createActivityStep(typedStage, typedStage, status, detail),
+      ]);
+    };
+
+    const emitApprovalCard = (pendingCall: Record<string, any>): boolean => {
+      if (!pendingCall?.approval_id) return false;
+      handledTerminal = true;
+      const toolName = String(pendingCall.tool_name || 'system_control');
+      const args =
+        pendingCall.arguments && typeof pendingCall.arguments === 'object'
+          ? (pendingCall.arguments as Record<string, any>)
+          : {};
+      const toolAction = String(
+        args.action ||
+          args.app_name ||
+          args.appName ||
+          args.operation ||
+          args.file_path ||
+          'action'
+      );
+      let title: string;
+      if (toolName === 'open_application') {
+        title = `Launch application "${toolAction}" on this Windows machine?`;
+      } else if (toolName === 'create_file') {
+        title = `Create file "${String(args.file_path || toolAction)}" in the Nova workspace?`;
+      } else if (toolName === 'file_operation') {
+        const op = String(args.operation || 'modify');
+        const src = String(args.source_path || '');
+        const dst = args.destination_path ? ` → "${String(args.destination_path)}"` : '';
+        title = `Perform file operation "${op}" on "${src}"${dst}?`;
+      } else {
+        title = `Execute ${toolName} (${toolAction}) on this Windows machine?`;
+      }
+      pushLiveStep('performing_action', 'done');
+      emitUpdate({
+        isComplete: true,
+        thinkingStage: undefined,
+        streamingContent: '',
+        activitySteps: liveSteps,
+        blocks: [
+          {
+            id: `b-appr-${pendingCall.approval_id}`,
+            type: 'approval',
+            approvalData: {
+              id: String(pendingCall.approval_id),
+              title,
+              actionType: `${toolName}:${toolAction}`,
+              riskLevel:
+                toolAction === 'CLIPBOARD_SET' || args.operation === 'delete'
+                  ? 'HIGH'
+                  : 'MEDIUM',
+              status: 'pending',
+              toolName,
+              toolAction,
+              toolParameters:
+                args.parameters && typeof args.parameters === 'object'
+                  ? args.parameters
+                  : undefined,
+            },
+          },
+        ],
+      });
+      return true;
+    };
+
+    const unsubscribe = window.novaDesktop!.onInferenceStreamEvent!((ev) => {
+      if (!ev || ev.streamId !== streamId) return;
+      if (conversationId && ev.conversationId && ev.conversationId !== conversationId) return;
+      if (handledTerminal) return;
+
+      const evType = typeof ev.type === 'string' ? ev.type : '';
+      if (evType === 'activity') {
+        const stage = typeof ev.stage === 'string' ? ev.stage : '';
+        const status: ActivityStepStatus =
+          ev.status === 'done' || ev.status === 'error' || ev.status === 'cancelled'
+            ? ev.status
+            : 'active';
+        const detail = typeof ev.detail === 'string' ? ev.detail : undefined;
+        pushLiveStep(stage, status, detail);
+        emitUpdate({
+          thinkingStage: stage.toUpperCase(),
+          streamingContent: streamAccumulated,
+          activitySteps: liveSteps,
+          blocks: streamAccumulated ? parseBlocksFromText(streamAccumulated) : undefined,
+        });
+      } else if (evType === 'token') {
+        const tok = typeof ev.text === 'string' ? ev.text : '';
+        if (!tok) return;
+        streamAccumulated += tok;
+        emitUpdate({
+          thinkingStage: 'STREAMING',
+          streamingContent: streamAccumulated,
+          activitySteps: liveSteps,
+          blocks: parseBlocksFromText(streamAccumulated),
+        });
+      } else if (evType === 'approval') {
+        const pendingCall =
+          ev.approval && typeof ev.approval === 'object'
+            ? (ev.approval as Record<string, any>)
+            : Array.isArray(ev.tool_calls)
+              ? (ev.tool_calls.find((tc: any) => tc?.requires_approval && tc?.approval_id) as Record<string, any> | undefined)
+              : undefined;
+        if (pendingCall) {
+          emitApprovalCard(pendingCall);
+        }
+      } else if (evType === 'cancelled') {
+        handledTerminal = true;
+        pushLiveStep('thinking', 'cancelled');
+        const partial = streamAccumulated.trim();
+        emitUpdate({
+          isComplete: true,
+          cancelled: true,
+          thinkingStage: undefined,
+          streamingContent: partial,
+          activitySteps: liveSteps,
+          blocks: partial
+            ? parseBlocksFromText(`${partial}\n\n*(Stopped before completion)*`)
+            : [{ id: `b-cancel-${Date.now()}`, type: 'markdown', content: '*(Stopped before completion)*' }],
+        });
+      } else if (evType === 'error') {
+        const errCode = typeof ev.error === 'string' ? ev.error : 'STREAM_ERROR';
+        if (errCode === 'IPC_HANDLER_MISSING') {
+          shouldFallbackToChat = true;
+          return;
+        }
+        handledTerminal = true;
+        pushLiveStep('thinking', 'error');
+        const friendly =
+          errCode === 'AUTH_REQUIRED'
+            ? 'Your session is not authenticated. Please sign in to run Nova Chat and Windows system tools.'
+            : errCode === 'PERMISSION_DENIED'
+              ? 'Your account does not have permission to execute this inference request.'
+              : errCode === 'BACKEND_TIMEOUT' || errCode === 'OLLAMA_TIMEOUT'
+                ? 'Local Nova backend timed out waiting for the model response. Please retry.'
+                : errCode === 'BACKEND_UNAVAILABLE' || errCode === 'OLLAMA_UNAVAILABLE'
+                  ? 'Local AI engine or backend is unavailable. Please ensure FastAPI and Ollama are running.'
+                  : `Streaming inference failed (${errCode}).`;
+        const partial = streamAccumulated.trim();
+        const combined = partial ? `${partial}\n\n**Error**: ${friendly}` : `**Error**: ${friendly}`;
+        emitUpdate({
+          isComplete: true,
+          failed: true,
+          thinkingStage: undefined,
+          streamingContent: combined,
+          activitySteps: liveSteps,
+          blocks: parseBlocksFromText(combined),
+        });
+      } else if (evType === 'done') {
+        if (ev.execution_status === 'NEEDS_APPROVAL') {
+          const fallbackCall = Array.isArray(ev.tool_calls)
+            ? (ev.tool_calls.find((tc: any) => tc?.requires_approval && tc?.approval_id) as Record<string, any> | undefined)
+            : undefined;
+          if (fallbackCall && emitApprovalCard(fallbackCall)) {
+            return;
+          }
+          handledTerminal = true;
+          pushLiveStep('thinking', 'error');
+          emitUpdate({
+            isComplete: true,
+            failed: true,
+            thinkingStage: undefined,
+            streamingContent: 'Approval is required, but approval metadata was missing. Action was not executed.',
+            activitySteps: liveSteps,
+            blocks: [
+              {
+                id: `b-appr-err-${Date.now()}`,
+                type: 'markdown',
+                content: '**Approval required**: Could not display the approval request metadata. Nothing was executed.',
+              },
+            ],
+          });
+          return;
+        }
+        handledTerminal = true;
+        const partial = streamAccumulated.trim();
+        if (partial) {
+          const looksIncomplete = isLikelyIncompleteOutput(partial);
+          const blocks = parseBlocksFromText(partial);
+          if (looksIncomplete) {
+            pushLiveStep('preparing_answer', 'error', 'Output appears incomplete');
+            blocks.push({
+              id: `b-incomplete-${Date.now()}`,
+              type: 'markdown',
+              content: '*(Note: Response appears incomplete and ended before the next section. No missing content was fabricated.)*',
+            });
+          }
+          emitUpdate({
+            isComplete: true,
+            incomplete: looksIncomplete,
+            thinkingStage: undefined,
+            streamingContent: partial,
+            activitySteps: liveSteps,
+            blocks,
+          });
+        } else {
+          emitUpdate({
+            isComplete: true,
+            failed: true,
+            thinkingStage: undefined,
+            streamingContent: 'Backend returned an empty response. No fabricated result was generated.',
+            activitySteps: liveSteps,
+            blocks: [
+              {
+                id: `b-err-${Date.now()}`,
+                type: 'markdown',
+                content: '**Error**: Backend returned an empty response. No simulated tool output was generated.',
+              },
+            ],
+          });
+        }
+      }
+    });
+
+    const onAbort = () => {
+      void window.novaDesktop?.cancelInferenceStream?.(streamId);
+    };
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const safeHistory =
+        history && history.length > 0
+          ? history
+              .filter((m) => m && typeof m.role === 'string' && typeof m.content === 'string')
+              .map((m) => ({ role: m.role, content: m.content }))
+          : undefined;
+      const startRes = await window.novaDesktop!.startInferenceStream!({
+        streamId,
+        prompt,
+        model: 'qwen3:8b',
+        messages: safeHistory && safeHistory.length > 0 ? safeHistory : undefined,
+        conversationId,
+      });
+      if (startRes?.error === 'IPC_HANDLER_MISSING') {
+        shouldFallbackToChat = true;
+      } else if (!handledTerminal && !shouldFallbackToChat) {
+        if (
+          startRes?.terminalApproval &&
+          typeof startRes.terminalApproval === 'object' &&
+          emitApprovalCard(startRes.terminalApproval as Record<string, any>)
+        ) {
+          return;
+        }
+        if (
+          abortSignal?.aborted ||
+          startRes?.cancelled ||
+          startRes?.terminalStatus === 'CANCELLED'
+        ) {
+          pushLiveStep('thinking', 'cancelled');
+          const partial = (streamAccumulated || (typeof startRes?.terminalContent === 'string' ? startRes.terminalContent : '')).trim();
+          emitUpdate({
+            isComplete: true,
+            cancelled: true,
+            thinkingStage: undefined,
+            streamingContent: partial,
+            activitySteps: liveSteps,
+            blocks: partial
+              ? parseBlocksFromText(`${partial}\n\n*(Stopped before completion)*`)
+              : [{ id: `b-cancel-${Date.now()}`, type: 'markdown', content: '*(Stopped before completion)*' }],
+          });
+        } else if (!startRes?.ok || startRes?.terminalError || startRes?.terminalStatus === 'ERROR') {
+          pushLiveStep('thinking', 'error');
+          const errCode = startRes?.terminalError || startRes?.error || 'STREAM_ERROR';
+          const partial = (streamAccumulated || (typeof startRes?.terminalContent === 'string' ? startRes.terminalContent : '')).trim();
+          const msg = `Streaming inference failed (${errCode}).`;
+          emitUpdate({
+            isComplete: true,
+            failed: true,
+            thinkingStage: undefined,
+            streamingContent: partial ? `${partial}\n\n${msg}` : msg,
+            activitySteps: liveSteps,
+            blocks: parseBlocksFromText(partial ? `${partial}\n\n**Error**: ${msg}` : `**Error**: ${msg}`),
+          });
+        } else if (
+          streamAccumulated.trim() ||
+          (typeof startRes?.terminalContent === 'string' && startRes.terminalContent.trim())
+        ) {
+          const accText = streamAccumulated.trim();
+          const termText =
+            typeof startRes?.terminalContent === 'string' ? startRes.terminalContent.trim() : '';
+          // Prefer whichever buffer captured more complete output (guards against IPC lag)
+          const finalText = termText.length > accText.length ? termText : accText;
+          const missingTerminalDone = !startRes?.terminalStatus;
+          const looksIncomplete = missingTerminalDone || isLikelyIncompleteOutput(finalText);
+          const blocks = parseBlocksFromText(finalText);
+          pushLiveStep('understanding', 'done');
+          if (looksIncomplete) {
+            pushLiveStep(
+              'preparing_answer',
+              'error',
+              missingTerminalDone ? 'Stream closed before completion' : 'Output appears incomplete'
+            );
+            blocks.push({
+              id: `b-incomplete-${Date.now()}`,
+              type: 'markdown',
+              content: missingTerminalDone
+                ? '*(Note: Stream ended before completion; output may be incomplete. No missing content was fabricated.)*'
+                : '*(Note: Response appears incomplete and ended before the next section. No missing content was fabricated.)*',
+            });
+          } else {
+            pushLiveStep('preparing_answer', 'done');
+          }
+          emitUpdate({
+            isComplete: true,
+            incomplete: looksIncomplete,
+            thinkingStage: undefined,
+            streamingContent: finalText,
+            activitySteps: liveSteps,
+            blocks,
+          });
+        } else {
+          // Never leave the UI stuck in "Stop generating" when a stream closes without a terminal event
+          pushLiveStep('thinking', 'error');
+          emitUpdate({
+            isComplete: true,
+            failed: true,
+            thinkingStage: undefined,
+            streamingContent: 'Stream ended without a final response. Nothing was executed.',
+            activitySteps: liveSteps,
+            blocks: [
+              {
+                id: `b-end-${Date.now()}`,
+                type: 'markdown',
+                content: '**Notice**: Stream ended without a final response. Nothing was executed.',
+              },
+            ],
+          });
+        }
+      }
+      if (!shouldFallbackToChat) {
+        return;
+      }
+    } catch {
+      if (!shouldFallbackToChat && !handledTerminal) {
+        pushLiveStep('thinking', 'error');
+        emitUpdate({
+          isComplete: true,
+          failed: true,
+          thinkingStage: undefined,
+          streamingContent: 'Desktop streaming bridge failed. No unverified response was generated.',
+          activitySteps: liveSteps,
+          blocks: [
+            {
+              id: `b-err-${Date.now()}`,
+              type: 'markdown',
+              content: '**Error**: Desktop streaming bridge failed. No unverified response was generated.',
+            },
+          ],
+        });
+        return;
+      }
+    } finally {
+      abortSignal?.removeEventListener('abort', onAbort);
+      unsubscribe();
+    }
+  }
+
+  // 0b. Compatibility Fallback in Electron Desktop: Non-Streaming Main-Process Authenticated IPC Bridge
   // JWTs never enter renderer localStorage/sessionStorage. No silent fallback to tool-less Ollama.
   if (typeof window !== 'undefined' && typeof window.novaDesktop?.inferenceChat === 'function') {
     if (abortSignal?.aborted) return;
     emitUpdate({
-      thinkingStage: 'EXECUTING',
-      streamingContent: 'Running local model...',
+      thinkingStage: 'THINKING',
+      streamingContent: '',
+      activitySteps: [
+        createActivityStep('understanding', 'understanding', 'done'),
+        createActivityStep('thinking', 'thinking', 'active'),
+      ],
     });
     try {
       const safeHistory =
@@ -159,6 +583,7 @@ export async function executeRealStreamingResponse(
             isComplete: true,
             thinkingStage: undefined,
             streamingContent: content,
+            activitySteps: buildActivityFromInferenceResponse(data),
             blocks: parseBlocksFromText(content),
           });
           return;
@@ -167,6 +592,7 @@ export async function executeRealStreamingResponse(
           isComplete: true,
           thinkingStage: undefined,
           streamingContent: 'Backend returned an empty response. No fabricated result was generated.',
+          activitySteps: buildActivityFromInferenceResponse(data, { failed: true }),
           blocks: [
             {
               id: `b-err-${Date.now()}`,
@@ -197,6 +623,7 @@ export async function executeRealStreamingResponse(
         isComplete: true,
         thinkingStage: undefined,
         streamingContent: friendly,
+        activitySteps: buildActivityFromInferenceResponse({}, { failed: true }),
         blocks: [
           {
             id: `b-err-${Date.now()}`,

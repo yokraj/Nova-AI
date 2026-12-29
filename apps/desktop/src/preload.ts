@@ -225,6 +225,63 @@ contextBridge.exposeInMainWorld('novaDesktop', {
     });
   },
 
+  startInferenceStream: (payload: {
+    streamId?: string;
+    prompt: string;
+    model?: string;
+    messages?: Array<{ role: string; content: string }>;
+    conversationId?: string;
+    approvalToken?: string;
+  }): Promise<{
+    ok: boolean;
+    status?: number;
+    streamId?: string;
+    cancelled?: boolean;
+    error?: string;
+  }> => {
+    if (!payload || typeof payload.prompt !== 'string' || !payload.prompt.trim()) {
+      return Promise.resolve({ ok: false, status: 400, error: 'INVALID_PROMPT' });
+    }
+    const safePayload = {
+      streamId: typeof payload.streamId === 'string' ? payload.streamId : undefined,
+      prompt: payload.prompt,
+      model: typeof payload.model === 'string' ? payload.model : undefined,
+      messages: Array.isArray(payload.messages)
+        ? payload.messages
+            .filter(
+              (m): m is { role: string; content: string } =>
+                Boolean(m) && typeof m.role === 'string' && typeof m.content === 'string'
+            )
+            .map((m) => ({ role: m.role, content: m.content }))
+        : undefined,
+      conversationId: typeof payload.conversationId === 'string' ? payload.conversationId : undefined,
+      approvalToken: typeof payload.approvalToken === 'string' ? payload.approvalToken : undefined,
+    };
+    return ipcRenderer.invoke('nova:inference:stream-start', safePayload).catch((err: unknown) => {
+      const rawMsg = err instanceof Error ? err.message : '';
+      const code = rawMsg.includes('No handler registered')
+        ? 'IPC_HANDLER_MISSING'
+        : 'IPC_INVOKE_FAILED';
+      return { ok: false, status: 500, error: code };
+    });
+  },
+
+  cancelInferenceStream: (streamId?: string): Promise<{ ok: boolean; error?: string }> => {
+    return ipcRenderer
+      .invoke('nova:inference:stream-cancel', typeof streamId === 'string' ? streamId : undefined)
+      .catch(() => ({ ok: false, error: 'IPC_INVOKE_FAILED' }));
+  },
+
+  onInferenceStreamEvent: (callback: (event: Record<string, unknown>) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, data: Record<string, unknown>) => {
+      callback(data);
+    };
+    ipcRenderer.on('nova:inference:stream-event', handler);
+    return () => {
+      ipcRenderer.removeListener('nova:inference:stream-event', handler);
+    };
+  },
+
   listWindowsApps: (options?: { forceRefresh?: boolean }): Promise<{
     ok: boolean;
     installedApps: Array<{
@@ -281,6 +338,111 @@ contextBridge.exposeInMainWorld('novaDesktop', {
       return Promise.resolve({ ok: false, error: 'INVALID_APPROVAL_ID' });
     }
     return ipcRenderer.invoke('nova:inference:approval', { approvalId, decision });
+  },
+
+  listConversations: (options?: { limit?: number; offset?: number }): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Array<Record<string, unknown>>;
+    error?: string;
+  }> => ipcRenderer.invoke('nova:conversations:list', options),
+
+  searchConversations: (
+    query: string,
+    limit?: number
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Array<Record<string, unknown>>;
+    error?: string;
+  }> => {
+    if (typeof query !== 'string' || !query.trim()) {
+      return Promise.resolve({ ok: true, status: 200, data: [] });
+    }
+    return ipcRenderer.invoke('nova:conversations:search', { query: query.trim(), limit });
+  },
+
+  createConversation: (
+    title: string
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+  }> => {
+    if (typeof title !== 'string' || !title.trim()) {
+      return Promise.resolve({ ok: false, status: 400, error: 'INVALID_TITLE' });
+    }
+    return ipcRenderer.invoke('nova:conversations:create', { title: title.trim() });
+  },
+
+  getConversationMessages: (
+    conversationId: string
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Array<Record<string, unknown>>;
+    error?: string;
+  }> => {
+    if (typeof conversationId !== 'string' || !conversationId.trim()) {
+      return Promise.resolve({ ok: false, status: 400, error: 'INVALID_CONVERSATION_ID' });
+    }
+    return ipcRenderer.invoke('nova:conversations:get-messages', conversationId);
+  },
+
+  addConversationMessage: (
+    conversationId: string,
+    role: string,
+    content: string
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+  }> => {
+    if (
+      typeof conversationId !== 'string' ||
+      !conversationId.trim() ||
+      typeof role !== 'string' ||
+      typeof content !== 'string' ||
+      !content.trim()
+    ) {
+      return Promise.resolve({ ok: false, status: 400, error: 'INVALID_MESSAGE' });
+    }
+    return ipcRenderer.invoke('nova:conversations:add-message', { conversationId, role, content });
+  },
+
+  renameConversation: (
+    conversationId: string,
+    title: string
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+  }> => {
+    if (
+      typeof conversationId !== 'string' ||
+      !conversationId.trim() ||
+      typeof title !== 'string' ||
+      !title.trim()
+    ) {
+      return Promise.resolve({ ok: false, status: 400, error: 'INVALID_RENAME_PAYLOAD' });
+    }
+    return ipcRenderer.invoke('nova:conversations:rename', { conversationId, title: title.trim() });
+  },
+
+  deleteConversation: (
+    conversationId: string
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    error?: string;
+  }> => {
+    if (typeof conversationId !== 'string' || !conversationId.trim()) {
+      return Promise.resolve({ ok: false, status: 400, error: 'INVALID_CONVERSATION_ID' });
+    }
+    return ipcRenderer.invoke('nova:conversations:delete', conversationId);
   },
 
   toggleCompanionPetWindow: (): Promise<{ ok: boolean; visible: boolean }> =>

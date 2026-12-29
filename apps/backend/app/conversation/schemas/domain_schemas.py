@@ -63,3 +63,15 @@ class ConversationSummary(BaseModel):
     status: str
     last_message_at: Optional[datetime] = None
     created_at: datetime
+
+
+class ConversationSearchResult(BaseModel):
+    """Owner-scoped search hit across conversation titles and message contents."""
+
+    id: uuid.UUID
+    title: str
+    status: str
+    matched_in: str
+    snippet: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime

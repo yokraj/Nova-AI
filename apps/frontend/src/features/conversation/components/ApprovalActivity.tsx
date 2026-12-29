@@ -67,6 +67,11 @@ export const ApprovalActivity: React.FC<ApprovalActivityProps> = ({
           <X className="w-4 h-4 text-rose-400" />
           <span>Status: Action REJECTED by owner (not executed).</span>
         </div>
+      ) : data.status === 'expired' ? (
+        <div className="flex items-center space-x-2 text-slate-400 font-bold">
+          <ShieldAlert className="w-4 h-4 text-slate-400" />
+          <span>Status: Approval EXPIRED or cleared (not executed).</span>
+        </div>
       ) : (
         <div className="flex items-center space-x-2 text-amber-300 font-bold">
           <ShieldCheck className="w-4 h-4 text-amber-400" />

@@ -84,6 +84,77 @@ export interface NovaDesktopBridge {
     data?: Record<string, unknown>;
     error?: string;
   }>;
+  startInferenceStream?: (payload: {
+    streamId?: string;
+    prompt: string;
+    model?: string;
+    messages?: Array<{ role: string; content: string }>;
+    conversationId?: string;
+    approvalToken?: string;
+  }) => Promise<{
+    ok: boolean;
+    status?: number;
+    streamId?: string;
+    cancelled?: boolean;
+    terminalApproval?: Record<string, unknown>;
+    terminalContent?: string;
+    terminalStatus?: string;
+    terminalError?: string;
+    error?: string;
+  }>;
+  cancelInferenceStream?: (streamId?: string) => Promise<{
+    ok: boolean;
+    error?: string;
+  }>;
+  onInferenceStreamEvent?: (callback: (event: Record<string, unknown>) => void) => () => void;
+  listConversations?: (options?: { limit?: number; offset?: number }) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Array<Record<string, unknown>>;
+    error?: string;
+  }>;
+  searchConversations?: (query: string, limit?: number) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Array<Record<string, unknown>>;
+    error?: string;
+  }>;
+  createConversation?: (title: string) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+  }>;
+  getConversationMessages?: (conversationId: string) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Array<Record<string, unknown>>;
+    error?: string;
+  }>;
+  addConversationMessage?: (
+    conversationId: string,
+    role: string,
+    content: string
+  ) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+  }>;
+  renameConversation?: (
+    conversationId: string,
+    title: string
+  ) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+  }>;
+  deleteConversation?: (conversationId: string) => Promise<{
+    ok: boolean;
+    status?: number;
+    error?: string;
+  }>;
   listWindowsApps?: (options?: { forceRefresh?: boolean }) => Promise<{
     ok: boolean;
     installedApps: Array<{

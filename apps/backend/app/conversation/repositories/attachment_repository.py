@@ -57,7 +57,7 @@ class AttachmentRepository(IAttachmentRepository):
         """
         stmt = select(Attachment).where(Attachment.id == attachment_id)
         result = await self.session.execute(stmt)
-        return result.scalar_or_none()
+        return result.scalar_one_or_none()
 
     async def list_by_message(self, message_id: uuid.UUID) -> List[Attachment]:
         """Retrieves all attachment records associated with message.

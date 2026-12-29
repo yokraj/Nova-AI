@@ -147,23 +147,22 @@ class UnifiedToolRegistry:
         action_key = tool_name
 
         if tool_name == "create_file":
+            # Every file creation or overwrite is a disk mutation requiring explicit approval.
+            level = ToolPermissionLevel.SENSITIVE
             fp = arguments.get("file_path", "")
             if fp:
                 try:
                     resolved = self.guard.resolve_workspace_path(fp)
                     if resolved.exists():
-                        level = ToolPermissionLevel.SENSITIVE
                         action_key = "create_file_overwrite"
                 except Exception:
-                    level = ToolPermissionLevel.SENSITIVE
+                    action_key = "create_file"
 
         elif tool_name == "file_operation":
+            # All filesystem mutations (copy, move, duplicate, delete, or unknown) require approval.
             op = str(arguments.get("operation", "")).lower().strip()
-            action_key = f"file_operation_{op}"
-            if op in ("delete", "move"):
-                level = ToolPermissionLevel.SENSITIVE
-            else:
-                level = ToolPermissionLevel.USER
+            action_key = f"file_operation_{op}" if op else "file_operation"
+            level = ToolPermissionLevel.SENSITIVE
 
         elif tool_name == "keyboard_press":
             key = str(arguments.get("key_name", "")).lower().strip()
@@ -282,6 +281,17 @@ class UnifiedToolRegistry:
                     duration_sec=round(time.perf_counter() - t0, 4),
                     verified=False,
                     verification_details="Blocked by ServerApprovalManager (no approval token provided).",
+                )
+
+            if approval_manager is None:
+                logger.error("tool_execution_blocked_approval_manager_missing", tool=name, action=action_key)
+                return ToolExecutionResult(
+                    tool_name=name,
+                    success=False,
+                    error=f"Security Error: Approval service unavailable. Action '{action_key}' denied (fail closed).",
+                    duration_sec=round(time.perf_counter() - t0, 4),
+                    verified=False,
+                    verification_details="Blocked: ServerApprovalManager unavailable.",
                 )
 
             is_valid, validation_msg = approval_manager.validate_and_consume_approval(
@@ -453,7 +463,7 @@ class UnifiedToolRegistry:
                     },
                     "required": ["file_path", "content"],
                 },
-                permission_level=ToolPermissionLevel.USER,
+                permission_level=ToolPermissionLevel.SENSITIVE,
                 handler=self._handle_create_file,
                 verifier=self._verify_create_file,
             )

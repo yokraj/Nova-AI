@@ -1,15 +1,82 @@
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { APP_CONFIG } from '@/config/app.config';
-import { useConversationState } from './useConversationState';
+import { useConversationState, isPersistedConversationId } from './useConversationState';
 import { ConversationMessage, AttachmentFile } from '../types/message';
 import { executeRealStreamingResponse } from '../services/realConversationEngine';
+import { conversationApiService } from '@/services/api/conversationApiService';
 
 export function useConversation() {
   const convState = useConversationState();
   const abortControllerRef = useRef<AbortController | null>(null);
+  const persistedMessageIdsRef = useRef<Set<string>>(new Set());
+  const tempToRealIdRef = useRef<Map<string, string>>(new Map());
+  const pendingCreateRef = useRef<Map<string, Promise<string>>>(new Map());
+  const inFlightApprovalsRef = useRef<Set<string>>(new Set());
+
+  const ensurePersistedConversation = (currentId: string, titleHint: string): Promise<string> => {
+    if (isPersistedConversationId(currentId)) return Promise.resolve(currentId);
+    const mapped = tempToRealIdRef.current.get(currentId);
+    if (mapped) return Promise.resolve(mapped);
+    const inFlight = pendingCreateRef.current.get(currentId);
+    if (inFlight) return inFlight;
+
+    const title = titleHint.trim().slice(0, 60) || 'New Conversation';
+    const promise = conversationApiService
+      .createConversation(title)
+      .then((created) => {
+        if (!created?.id) {
+          convState.setPersistenceState('OFFLINE');
+          return currentId;
+        }
+        tempToRealIdRef.current.set(currentId, created.id);
+        convState.setConversations((prev) =>
+          prev.map((c) => (c.id === currentId ? { ...c, id: created.id, title: created.title } : c))
+        );
+        convState.setActiveConversationId((activeId) =>
+          activeId === currentId ? created.id : activeId
+        );
+        convState.setPersistenceState('PERSISTED');
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('nova:conversations-updated'));
+        }
+        return created.id;
+      })
+      .finally(() => {
+        pendingCreateRef.current.delete(currentId);
+      });
+
+    pendingCreateRef.current.set(currentId, promise);
+    return promise;
+  };
+
+  const persistMessageOnce = async (localMsgId: string, convId: string, role: string, content: string) => {
+    const clean = content.trim();
+    if (!clean || !isPersistedConversationId(convId)) return;
+    if (persistedMessageIdsRef.current.has(localMsgId)) return;
+    persistedMessageIdsRef.current.add(localMsgId);
+    const saved = await conversationApiService.addMessage(convId, role, clean);
+    if (!saved?.id) {
+      persistedMessageIdsRef.current.delete(localMsgId);
+      convState.setPersistenceState('OFFLINE');
+      return;
+    }
+    persistedMessageIdsRef.current.add(saved.id);
+    convState.setPersistenceState('PERSISTED');
+    convState.setConversations((prev) =>
+      prev.map((c) =>
+        c.id !== convId
+          ? c
+          : {
+              ...c,
+              messages: c.messages.map((m) => (m.id === localMsgId ? { ...m, id: saved.id } : m)),
+            }
+      )
+    );
+  };
 
   const handleSendMessage = (prompt: string, attachments?: AttachmentFile[]) => {
     if (!prompt.trim() || !convState.activeConversationId) return;
+    const targetConvId = convState.activeConversationId;
 
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -17,8 +84,9 @@ export function useConversation() {
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
 
+    const userMsgId = `msg_user_${Date.now()}`;
     const userMsg: ConversationMessage = {
-      id: `msg_user_${Date.now()}`,
+      id: userMsgId,
       role: 'user',
       content: prompt,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -39,7 +107,7 @@ export function useConversation() {
     // Update conversation with user message and initial thinking assistant message
     convState.setConversations((prev) =>
       prev.map((c) => {
-        if (c.id === convState.activeConversationId) {
+        if (c.id === targetConvId) {
           const updatedMessages = [...c.messages, userMsg, initialAssistantMsg];
           const newTitle = c.messages.length === 0 ? prompt.substring(0, 35) + '...' : c.title;
           return {
@@ -57,33 +125,56 @@ export function useConversation() {
     convState.setCurrentThinkingStage('UNDERSTANDING');
 
     // Extract prior turns for multi-turn conversational context
-    const currentConv = convState.conversations.find((c) => c.id === convState.activeConversationId);
+    const currentConv = convState.conversations.find((c) => c.id === targetConvId);
     const priorTurns = (currentConv?.messages || [])
       .filter((m) => m.content && m.status === 'complete')
       .map((m) => ({ role: m.role, content: m.content }));
+
+    // Ensure backend conversation exists and persist user message (preserved even if inference fails)
+    const convIdPromise = ensurePersistedConversation(targetConvId, prompt.slice(0, 60)).then(
+      async (realConvId) => {
+        await persistMessageOnce(userMsgId, realConvId, 'user', prompt);
+        return realConvId;
+      }
+    );
 
     // Run real streaming response from backend / Ollama
     executeRealStreamingResponse(
       prompt,
       (update) => {
+        // Ignore stale updates from a superseded or cancelled request
+        if (abortControllerRef.current !== abortController) return;
         convState.setCurrentThinkingStage(update.thinkingStage || null);
+        const resolvedContent =
+          update.blocks && update.blocks.length > 0
+            ? update.blocks
+                .filter((b) => !b.id.startsWith('b-incomplete-'))
+                .map((b) => (b.content ? b.content : b.codeData?.code ? `\`\`\`${b.codeData.language}\n${b.codeData.code}\n\`\`\`` : ''))
+                .filter(Boolean)
+                .join('\n\n')
+            : update.streamingContent || '';
 
+        const nextStatus: ConversationMessage['status'] = !update.isComplete
+          ? 'streaming'
+          : update.cancelled || update.failed || update.incomplete
+            ? 'error'
+            : 'complete';
+
+        const mappedTargetId = tempToRealIdRef.current.get(targetConvId);
         convState.setConversations((prev) =>
           prev.map((c) => {
-            if (c.id === convState.activeConversationId) {
+            if (c.id === targetConvId || (mappedTargetId && c.id === mappedTargetId)) {
               return {
                 ...c,
                 messages: c.messages.map((m) => {
                   if (m.id === assistantMsgId) {
                     return {
                       ...m,
-                      status: update.isComplete ? 'complete' : 'streaming',
+                      status: nextStatus,
                       thinkingStage: update.thinkingStage,
+                      activitySteps: update.activitySteps ?? m.activitySteps,
                       blocks: update.blocks || m.blocks,
-                      content:
-                        update.blocks && update.blocks[0]?.content
-                          ? update.blocks[0].content
-                          : update.streamingContent || m.content,
+                      content: update.streamingContent || resolvedContent || m.content,
                     };
                   }
                   return m;
@@ -97,11 +188,21 @@ export function useConversation() {
         if (update.isComplete) {
           convState.setIsStreaming(false);
           convState.setCurrentThinkingStage(null);
+          if (
+            resolvedContent.trim() &&
+            !update.cancelled &&
+            !update.failed &&
+            !abortController.signal.aborted
+          ) {
+            void convIdPromise.then((realConvId) =>
+              persistMessageOnce(assistantMsgId, realConvId, 'assistant', resolvedContent)
+            );
+          }
         }
       },
       abortController.signal,
       priorTurns,
-      convState.activeConversationId
+      targetConvId
     );
   };
 
@@ -110,9 +211,55 @@ export function useConversation() {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
+    convState.setConversations((prev) =>
+      prev.map((c) => {
+        if (c.id !== convState.activeConversationId) return c;
+        return {
+          ...c,
+          messages: c.messages.map((m) => {
+            if (m.status !== 'streaming' && m.status !== 'thinking') return m;
+            const nextSteps = (m.activitySteps || []).map((s) =>
+              s.status === 'active' ? { ...s, status: 'cancelled' as const } : s
+            );
+            const partial = (m.content || '').trim();
+            return {
+              ...m,
+              status: 'error',
+              thinkingStage: undefined,
+              activitySteps: nextSteps.length > 0 ? nextSteps : m.activitySteps,
+              content: partial ? `${partial}\n\n*(Stopped before completion)*` : '*(Stopped before completion)*',
+              blocks: partial
+                ? [...(m.blocks || []), { id: `b-stop-${Date.now()}`, type: 'markdown', content: '*(Stopped before completion)*' }]
+                : [{ id: `b-stop-${Date.now()}`, type: 'markdown', content: '*(Stopped before completion)*' }],
+            };
+          }),
+        };
+      })
+    );
     convState.setIsStreaming(false);
     convState.setCurrentThinkingStage(null);
   };
+
+  // Cancel any in-flight stream immediately when switching conversations or starting a new chat
+  // so Conv A's Ollama generation unwinds immediately and never leaks into or blocks Conv B.
+  useEffect(() => {
+    const cancelOnSwitch = () => {
+      if (!abortControllerRef.current) return;
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+      if (typeof window !== 'undefined') {
+        void window.novaDesktop?.cancelInferenceStream?.();
+      }
+      convState.setIsStreaming(false);
+      convState.setCurrentThinkingStage(null);
+    };
+    window.addEventListener('nova:new-conversation', cancelOnSwitch);
+    window.addEventListener('nova:select-conversation', cancelOnSwitch);
+    return () => {
+      window.removeEventListener('nova:new-conversation', cancelOnSwitch);
+      window.removeEventListener('nova:select-conversation', cancelOnSwitch);
+    };
+  }, [convState.setCurrentThinkingStage, convState.setIsStreaming]);
 
   const handleRegenerate = (msgId: string) => {
     if (!convState.activeConversation) return;
@@ -125,11 +272,13 @@ export function useConversation() {
   const updateApprovalBlockStatus = (
     msgId: string,
     approvalId: string,
-    status: 'approved' | 'executing' | 'executed' | 'failed' | 'rejected'
+    status: 'approved' | 'executing' | 'executed' | 'failed' | 'rejected' | 'expired',
+    targetConvId?: string | null
   ) => {
+    const convMatchId = targetConvId ?? convState.activeConversationId;
     convState.setConversations((prev) =>
       prev.map((c) => {
-        if (c.id === convState.activeConversationId) {
+        if (c.id === convMatchId) {
           return {
             ...c,
             messages: c.messages.map((m) => {
@@ -189,10 +338,16 @@ export function useConversation() {
     return nativeResult.message || 'Approved action completed.';
   };
 
-  const appendSingleResultBlock = (msgId: string, blockId: string, text: string) => {
+  const appendSingleResultBlock = (
+    msgId: string,
+    blockId: string,
+    text: string,
+    targetConvId?: string | null
+  ) => {
+    const convMatchId = targetConvId ?? convState.activeConversationId;
     convState.setConversations((prev) =>
       prev.map((c) => {
-        if (c.id !== convState.activeConversationId) return c;
+        if (c.id !== convMatchId) return c;
         return {
           ...c,
           messages: c.messages.map((m) => {
@@ -210,38 +365,64 @@ export function useConversation() {
     );
   };
 
+  const isExpiredOrStaleApprovalError = (errorText: string, status?: number): boolean => {
+    if (status === 404) return true;
+    const lower = (errorText || '').toLowerCase();
+    return (
+      lower.includes('expired') ||
+      lower.includes('not found') ||
+      lower.includes('already been consumed') ||
+      lower.includes('previously rejected') ||
+      lower.includes('no longer valid')
+    );
+  };
+
   const handleApproveAction = async (msgId: string, approvalId: string) => {
     if (!approvalId) return;
-    if (typeof window !== 'undefined' && window.novaDesktop?.respondInferenceApproval) {
-      updateApprovalBlockStatus(msgId, approvalId, 'executing');
-      const ipcRes = await window.novaDesktop.respondInferenceApproval(approvalId, 'approve');
-      if (ipcRes.ok && ipcRes.nativeResult?.status === 'COMPLETED') {
-        updateApprovalBlockStatus(msgId, approvalId, 'executed');
-        appendSingleResultBlock(
-          msgId,
-          `b-res-${approvalId}`,
-          formatNativeResultMarkdown(ipcRes.nativeResult)
-        );
-      } else if (ipcRes.ok) {
-        updateApprovalBlockStatus(msgId, approvalId, 'approved');
-        appendSingleResultBlock(
-          msgId,
-          `b-res-${approvalId}`,
-          'Action was approved by owner, but no desktop executor was matched for this tool type.'
-        );
-      } else {
-        updateApprovalBlockStatus(msgId, approvalId, 'failed');
-        appendSingleResultBlock(
-          msgId,
-          `b-err-${approvalId}`,
-          `Approved action could not be completed (${ipcRes.error || 'ERROR'}). No result was fabricated.`
-        );
-      }
-      return;
-    }
-    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
-    if (!token) return;
+    if (inFlightApprovalsRef.current.has(approvalId)) return;
+    inFlightApprovalsRef.current.add(approvalId);
+    const owningConvId = convState.activeConversationId;
     try {
+      if (typeof window !== 'undefined' && window.novaDesktop?.respondInferenceApproval) {
+        updateApprovalBlockStatus(msgId, approvalId, 'executing', owningConvId);
+        const ipcRes = await window.novaDesktop.respondInferenceApproval(approvalId, 'approve');
+        if (ipcRes.ok && ipcRes.nativeResult?.status === 'COMPLETED') {
+          updateApprovalBlockStatus(msgId, approvalId, 'executed', owningConvId);
+          appendSingleResultBlock(
+            msgId,
+            `b-res-${approvalId}`,
+            formatNativeResultMarkdown(ipcRes.nativeResult),
+            owningConvId
+          );
+        } else if (ipcRes.ok) {
+          updateApprovalBlockStatus(msgId, approvalId, 'approved', owningConvId);
+          appendSingleResultBlock(
+            msgId,
+            `b-res-${approvalId}`,
+            'Action was approved by owner, but no desktop executor was matched for this tool type.',
+            owningConvId
+          );
+        } else if (isExpiredOrStaleApprovalError(ipcRes.error || '')) {
+          updateApprovalBlockStatus(msgId, approvalId, 'expired', owningConvId);
+          appendSingleResultBlock(
+            msgId,
+            `b-exp-${approvalId}`,
+            `Approval is no longer valid (${ipcRes.error || 'EXPIRED_OR_NOT_FOUND'}). Nothing was executed.`,
+            owningConvId
+          );
+        } else {
+          updateApprovalBlockStatus(msgId, approvalId, 'failed', owningConvId);
+          appendSingleResultBlock(
+            msgId,
+            `b-err-${approvalId}`,
+            `Approved action could not be completed (${ipcRes.error || 'ERROR'}). No result was fabricated.`,
+            owningConvId
+          );
+        }
+        return;
+      }
+      const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
+      if (!token) return;
       const res = await fetch(
         `${APP_CONFIG.apiBaseUrl}/inference/approvals/${encodeURIComponent(approvalId)}/approve`,
         {
@@ -252,9 +433,14 @@ export function useConversation() {
           },
         }
       );
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.status === 404 || res.status === 400) {
+          updateApprovalBlockStatus(msgId, approvalId, 'expired', owningConvId);
+        }
+        return;
+      }
       const data = await res.json().catch(() => ({}));
-      updateApprovalBlockStatus(msgId, approvalId, 'approved');
+      updateApprovalBlockStatus(msgId, approvalId, 'approved', owningConvId);
       if (typeof window !== 'undefined' && typeof data?.approval_token === 'string' && data.approval_token) {
         window.dispatchEvent(
           new CustomEvent('nova:approval-token-issued', {
@@ -264,26 +450,40 @@ export function useConversation() {
       }
     } catch {
       // Fail closed: do not mutate local approval state when backend call fails
+    } finally {
+      inFlightApprovalsRef.current.delete(approvalId);
     }
   };
 
   const handleRejectAction = async (msgId: string, approvalId: string) => {
     if (!approvalId) return;
-    if (typeof window !== 'undefined' && window.novaDesktop?.respondInferenceApproval) {
-      const ipcRes = await window.novaDesktop.respondInferenceApproval(approvalId, 'reject');
-      if (ipcRes.ok) {
-        updateApprovalBlockStatus(msgId, approvalId, 'rejected');
-        appendSingleResultBlock(
-          msgId,
-          `b-rej-${approvalId}`,
-          'Action rejected by user. No Windows system operation was executed.'
-        );
-      }
-      return;
-    }
-    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
-    if (!token) return;
+    if (inFlightApprovalsRef.current.has(approvalId)) return;
+    inFlightApprovalsRef.current.add(approvalId);
+    const owningConvId = convState.activeConversationId;
     try {
+      if (typeof window !== 'undefined' && window.novaDesktop?.respondInferenceApproval) {
+        const ipcRes = await window.novaDesktop.respondInferenceApproval(approvalId, 'reject');
+        if (ipcRes.ok) {
+          updateApprovalBlockStatus(msgId, approvalId, 'rejected', owningConvId);
+          appendSingleResultBlock(
+            msgId,
+            `b-rej-${approvalId}`,
+            'Action rejected by user. No Windows system operation was executed.',
+            owningConvId
+          );
+        } else if (isExpiredOrStaleApprovalError(ipcRes.error || '')) {
+          updateApprovalBlockStatus(msgId, approvalId, 'expired', owningConvId);
+          appendSingleResultBlock(
+            msgId,
+            `b-exp-${approvalId}`,
+            `Approval is no longer valid (${ipcRes.error || 'EXPIRED_OR_NOT_FOUND'}). Nothing was executed.`,
+            owningConvId
+          );
+        }
+        return;
+      }
+      const token = typeof localStorage !== 'undefined' ? localStorage.getItem('nova_auth_token') : null;
+      if (!token) return;
       const res = await fetch(
         `${APP_CONFIG.apiBaseUrl}/inference/approvals/${encodeURIComponent(approvalId)}/reject`,
         {
@@ -294,10 +494,17 @@ export function useConversation() {
           },
         }
       );
-      if (!res.ok) return;
-      updateApprovalBlockStatus(msgId, approvalId, 'rejected');
+      if (!res.ok) {
+        if (res.status === 404 || res.status === 400) {
+          updateApprovalBlockStatus(msgId, approvalId, 'expired', owningConvId);
+        }
+        return;
+      }
+      updateApprovalBlockStatus(msgId, approvalId, 'rejected', owningConvId);
     } catch {
       // Fail closed: do not mutate local approval state when backend call fails
+    } finally {
+      inFlightApprovalsRef.current.delete(approvalId);
     }
   };
 

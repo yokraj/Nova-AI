@@ -6,7 +6,10 @@ Exposes CRUD resources mapped to CQRS use cases with JWT protection.
 from typing import Any, List
 import uuid
 from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy import or_, select
 
+from app.database.models import Conversation, Message
+from app.database.models.enums import ConversationStatus
 from app.database.session import get_db
 from app.core.dependency_container import register_request_dependencies, resolve
 from app.identity.infrastructure.rbac import get_current_user_claims
@@ -38,6 +41,7 @@ from app.conversation.application.use_cases import (
 from app.conversation.schemas.domain_schemas import (
     ConversationRequest,
     ConversationResponse,
+    ConversationSearchResult,
     ConversationSummary,
     MessageRequest,
     MessageResponse,
@@ -83,6 +87,120 @@ async def list_conversations(
     use_case = resolve(ListConversationsUseCase)
     query = ListConversationsQuery(user_id=user_id)
     return await use_case.execute(query, limit=limit, offset=offset)
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _build_snippet(content: str, needle: str, max_len: int = 120) -> str:
+    clean = " ".join((content or "").split())
+    if not clean:
+        return ""
+    idx = clean.lower().find(needle.lower())
+    if idx == -1 or len(clean) <= max_len:
+        return clean[:max_len] + ("..." if len(clean) > max_len else "")
+    start = max(0, idx - 36)
+    end = min(len(clean), idx + len(needle) + 64)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(clean) else ""
+    return f"{prefix}{clean[start:end].strip()}{suffix}"
+
+
+@router.get(
+    "/search",
+    response_model=List[ConversationSearchResult],
+)
+async def search_conversations(
+    q: str = Query(..., min_length=1, max_length=200),
+    limit: int = Query(20, ge=1, le=50),
+    session=Depends(get_db),
+    claims: dict = Depends(get_current_user_claims),
+) -> Any:
+    """Searches all persisted, owner-authorized conversations by title and message content."""
+    raw_query = (q or "").strip()
+    if not raw_query:
+        return []
+
+    user_id = uuid.UUID(claims["user_id"])
+    pattern = f"%{_escape_like(raw_query)}%"
+
+    # 1. Matching messages owned by the authenticated user (newest first)
+    msg_stmt = (
+        select(
+            Conversation.id,
+            Conversation.title,
+            Conversation.status,
+            Conversation.created_at,
+            Conversation.updated_at,
+            Message.content,
+        )
+        .join(Message, Message.conversation_id == Conversation.id)
+        .where(
+            Conversation.user_id == user_id,
+            Conversation.status != ConversationStatus.DELETED.value,
+            Message.content.ilike(pattern, escape="\\"),
+        )
+        .order_by(Message.created_at.desc())
+        .limit(limit * 4)
+    )
+    msg_rows = (await session.execute(msg_stmt)).all()
+
+    # 2. Matching conversation titles owned by the authenticated user (newest first)
+    title_stmt = (
+        select(
+            Conversation.id,
+            Conversation.title,
+            Conversation.status,
+            Conversation.created_at,
+            Conversation.updated_at,
+        )
+        .where(
+            Conversation.user_id == user_id,
+            Conversation.status != ConversationStatus.DELETED.value,
+            Conversation.title.ilike(pattern, escape="\\"),
+        )
+        .order_by(Conversation.created_at.desc())
+        .limit(limit * 2)
+    )
+    title_rows = (await session.execute(title_stmt)).all()
+
+    results_by_id: dict[uuid.UUID, ConversationSearchResult] = {}
+    for row in msg_rows:
+        conv_id, title, conv_status, created_at, updated_at, content = row
+        if conv_id in results_by_id:
+            continue
+        results_by_id[conv_id] = ConversationSearchResult(
+            id=conv_id,
+            title=title,
+            status=conv_status,
+            matched_in="message",
+            snippet=_build_snippet(content, raw_query),
+            created_at=created_at,
+            updated_at=updated_at,
+        )
+        if len(results_by_id) >= limit:
+            break
+
+    if len(results_by_id) < limit:
+        for row in title_rows:
+            conv_id, title, conv_status, created_at, updated_at = row
+            if conv_id in results_by_id:
+                continue
+            results_by_id[conv_id] = ConversationSearchResult(
+                id=conv_id,
+                title=title,
+                status=conv_status,
+                matched_in="title",
+                snippet=title,
+                created_at=created_at,
+                updated_at=updated_at,
+            )
+            if len(results_by_id) >= limit:
+                break
+
+    ordered = sorted(results_by_id.values(), key=lambda r: r.updated_at or r.created_at, reverse=True)
+    return ordered[:limit]
 
 
 @router.get(

@@ -240,6 +240,16 @@ class ServerApprovalManager:
                 if not user_id or not record.user_id or record.user_id != user_id:
                     return False, f"Approval ID '{approval_id}' not found or access denied."
 
+            if record.is_expired() or record.status == ApprovalStatus.EXPIRED:
+                record.status = ApprovalStatus.EXPIRED
+                return False, f"Approval ID '{approval_id}' has expired."
+
+            if record.status == ApprovalStatus.CONSUMED:
+                return False, f"Approval ID '{approval_id}' has already been consumed."
+
+            if record.status == ApprovalStatus.REJECTED:
+                return False, f"Approval ID '{approval_id}' was previously rejected."
+
             record.status = ApprovalStatus.REJECTED
             logger.info("approval_rejected", approval_id=approval_id, tool_name=record.tool_name, user_id=user_id, is_admin=is_admin)
             return True, f"Approval for tool '{record.tool_name}' has been rejected."

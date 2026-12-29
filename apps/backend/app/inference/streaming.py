@@ -5,7 +5,7 @@ thinking token handling, cancellation tokens, and zero mock fallbacks.
 """
 
 import json
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional
 import httpx
 import structlog
 
@@ -29,6 +29,7 @@ class StreamingEngine:
         messages: Optional[List[Dict[str, str]]] = None,
         system_prompt: Optional[str] = None,
         max_tokens: Optional[int] = None,
+        is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Asynchronous generator yielding streamed response tokens from target provider."""
         target_provider = (provider or self.config.default_provider).lower()
@@ -82,6 +83,15 @@ class StreamingEngine:
                     async with client.stream("POST", endpoint, json=payload) as response:
                         response.raise_for_status()
                         async for line in response.aiter_lines():
+                            if is_disconnected is not None and await is_disconnected():
+                                logger.info("streaming_ollama_client_disconnected", token_index=idx)
+                                yield {
+                                    "event": "cancelled",
+                                    "token_index": idx,
+                                    "text": "",
+                                    "is_final": True,
+                                }
+                                return
                             if not line or not line.strip():
                                 continue
                             try:
@@ -97,40 +107,56 @@ class StreamingEngine:
 
                                 if thinking_tok:
                                     if not is_thinking:
-                                        yield {"token_index": idx, "text": "<think>", "is_final": False}
+                                        yield {"event": "token", "token_index": idx, "text": "<think>", "is_final": False}
                                         idx += 1
                                         is_thinking = True
-                                    yield {"token_index": idx, "text": thinking_tok, "is_final": False}
+                                    yield {"event": "token", "token_index": idx, "text": thinking_tok, "is_final": False}
                                     idx += 1
 
                                 if response_tok:
                                     if is_thinking:
-                                        yield {"token_index": idx, "text": "</think>\n\n", "is_final": False}
+                                        yield {"event": "token", "token_index": idx, "text": "</think>\n\n", "is_final": False}
                                         idx += 1
                                         is_thinking = False
-                                    yield {"token_index": idx, "text": response_tok, "is_final": False}
+                                    yield {"event": "token", "token_index": idx, "text": response_tok, "is_final": False}
                                     idx += 1
 
                                 if is_done:
                                     if is_thinking:
-                                        yield {"token_index": idx, "text": "</think>\n\n", "is_final": False}
+                                        yield {"event": "token", "token_index": idx, "text": "</think>\n\n", "is_final": False}
                                         idx += 1
                                         is_thinking = False
-                                    yield {"token_index": idx, "text": "", "is_final": True}
+                                    yield {"event": "done", "token_index": idx, "text": "", "is_final": True}
                                     idx += 1
                                     break
                             except Exception:
                                 continue
-            except Exception as exc:
-                logger.error("streaming_ollama_failed", error=str(exc))
+            except httpx.TimeoutException as exc:
+                logger.error("streaming_ollama_timeout", error_type=type(exc).__name__)
                 yield {
+                    "event": "error",
                     "token_index": idx,
-                    "text": f"\n\n[Inference Error: Unable to complete stream via Ollama: {str(exc)}]",
+                    "text": "",
+                    "error": "OLLAMA_TIMEOUT",
+                    "message": "Local AI engine timed out while generating the response.",
+                    "is_final": True,
+                }
+            except Exception as exc:
+                logger.error("streaming_ollama_failed", error_type=type(exc).__name__)
+                yield {
+                    "event": "error",
+                    "token_index": idx,
+                    "text": "",
+                    "error": "OLLAMA_UNAVAILABLE",
+                    "message": "Unable to complete stream via local AI engine (Ollama).",
                     "is_final": True,
                 }
         else:
             yield {
+                "event": "error",
                 "token_index": 0,
-                "text": f"[Configuration Error: Provider '{provider}' not configured for streaming.]",
+                "text": "",
+                "error": "PROVIDER_NOT_CONFIGURED",
+                "message": f"Provider '{provider}' is not configured for streaming.",
                 "is_final": True,
             }

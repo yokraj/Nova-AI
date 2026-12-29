@@ -5,8 +5,9 @@ task classification, model catalog, provider listing, telemetry statistics, and 
 guarded by RBAC permissions.
 """
 
+import json
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,14 +66,21 @@ async def chat_inference(
 @router.post("/stream")
 async def stream_inference(
     request: ChatInferenceRequest,
+    raw_request: Request,
     db: AsyncSession = Depends(get_db),
     claims: dict = Depends(PermissionChecker("inference:stream")),
 ) -> Any:
-    """Streams SSE token completion chunks for prompt query."""
+    """Streams SSE token completion and structured activity/approval/done/error events."""
     user_id = claims.get("user_id")
-    service = StreamingService(repository=InferenceRepository(db))
+    memory_service = MemoryService(
+        repository=MemoryRepository(db),
+        vector_store=get_shared_vector_store(),
+        embedding_provider=get_shared_embedding_provider(),
+    )
+    service = StreamingService(repository=InferenceRepository(db), memory_service=memory_service)
     model = request.model or "qwen3:8b"
     provider = request.provider or "ollama"
+    use_json_events = (raw_request.headers.get("x-nova-stream-format", "").lower() == "json")
 
     async def event_generator():
         async for chunk in service.stream_chat(
@@ -83,12 +91,28 @@ async def stream_inference(
             system_prompt=request.system_prompt,
             max_tokens=request.max_tokens,
             use_deterministic_tools=request.use_deterministic_tools,
+            tools_enabled=request.tools_enabled,
             approval_token=request.approval_token,
             user_id=user_id,
+            is_disconnected=raw_request.is_disconnected,
         ):
-            yield f"data: {chunk['text']}\n\n"
+            if use_json_events:
+                ev_type = str(chunk.get("event") or "token")
+                payload = {k: v for k, v in chunk.items() if k != "event"}
+                payload["type"] = ev_type
+                yield f"event: {ev_type}\ndata: {json.dumps(payload, default=str)}\n\n"
+            else:
+                if chunk.get("event", "token") == "token" and chunk.get("text"):
+                    yield f"data: {chunk['text']}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/classify", response_model=TaskClassificationResponse, dependencies=[require_inference_chat])
@@ -158,6 +182,91 @@ async def approve_tool_execution(
         message=msg,
         approval_token=approval_id,
     )
+
+
+_BACKEND_RESUMABLE_APPROVAL_TOOLS = frozenset({"create_file", "file_operation"})
+
+
+@router.post("/approvals/{approval_id}/execute")
+async def execute_approved_tool(
+    approval_id: str,
+    claims: dict = Depends(PermissionChecker("inference:chat")),
+) -> Any:
+    """Executes an already-APPROVED backend filesystem tool once using server-stored arguments.
+
+    Security invariants:
+    - Accepts zero caller-supplied tool arguments or paths.
+    - Authorizes strictly against ServerApprovalManager (owner, status=APPROVED, unexpired, single-use).
+    - Allowlists only create_file and file_operation.
+    - Fails closed if approval manager is unavailable or any check fails.
+    """
+    if approval_manager is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Approval service unavailable.",
+        )
+    user_id = claims.get("user_id")
+    role = claims.get("role", "user")
+    is_admin = "inference:admin" in ROLE_PERMISSIONS.get(role, set())
+
+    record = approval_manager.get_approval(approval_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Approval record not found or access denied.",
+        )
+    if not is_admin:
+        if not user_id or not record.user_id or record.user_id != user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Approval record does not belong to the authenticated user.",
+            )
+    if record.tool_name not in _BACKEND_RESUMABLE_APPROVAL_TOOLS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Tool '{record.tool_name}' is not eligible for backend approval execution.",
+        )
+    if record.is_expired():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Approval record has expired.",
+        )
+    if record.status.value != "APPROVED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Approval record is in status '{record.status.value}', not APPROVED.",
+        )
+
+    from app.intelligence.unified_tool_registry import UnifiedToolRegistry
+
+    registry = UnifiedToolRegistry()
+    # Atomic single-use validation + SHA-256 args hash verification + execution + verification
+    result = await registry.execute_tool(
+        name=record.tool_name,
+        arguments=dict(record.arguments),
+        approval_token=approval_id,
+        user_id=user_id,
+    )
+    sanitized_output = sanitize_and_bound_tool_output(result.output) if result.output is not None else None
+    if not result.success:
+        return {
+            "status": "FAILED",
+            "approval_id": approval_id,
+            "tool_name": record.tool_name,
+            "verified": False,
+            "verification_details": result.verification_details,
+            "error": result.error or "EXECUTION_FAILED",
+            "duration_seconds": result.duration_sec,
+        }
+    return {
+        "status": "COMPLETED",
+        "approval_id": approval_id,
+        "tool_name": record.tool_name,
+        "verified": bool(result.verified),
+        "verification_details": result.verification_details,
+        "output": sanitized_output,
+        "duration_seconds": result.duration_sec,
+    }
 
 
 @router.post(

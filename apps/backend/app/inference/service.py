@@ -6,7 +6,7 @@ with deterministic math calculation, response verification, and multi-turn chat 
 """
 
 import asyncio
-from typing import Any, AsyncGenerator, Dict, List, Optional, cast
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional, cast
 import time
 import structlog
 
@@ -489,10 +489,15 @@ class ModelService:
 
 
 class StreamingService:
-    """Business service handling SSE token streaming."""
+    """Business service handling SSE token streaming with Memory/RAG and tool parity."""
 
-    def __init__(self, repository: InferenceRepository) -> None:
+    def __init__(
+        self,
+        repository: InferenceRepository,
+        memory_service: Optional[MemoryService] = None,
+    ) -> None:
         self.repository = repository
+        self.memory_service = memory_service
         self.streaming_engine = StreamingEngine()
         self.calculator = DeterministicCalculator()
         self.model_router = ModelRouter()
@@ -509,79 +514,347 @@ class StreamingService:
         system_prompt: Optional[str] = None,
         max_tokens: Optional[int] = None,
         use_deterministic_tools: bool = True,
+        tools_enabled: bool = True,
         approval_token: Optional[str] = None,
         user_id: Optional[str] = None,
+        is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """Generates streaming tokens with deterministic shortcut for exact arithmetic and document grounding."""
-        # Check Unified Agent Execution Engine for operational tasks and security checks
+        """Generates structured streaming events with Memory/RAG, tools, and disconnect handling."""
+        t0 = time.perf_counter()
+
+        yield {
+            "event": "activity",
+            "stage": "understanding",
+            "status": "active",
+            "is_final": False,
+            "text": "",
+        }
+
+        # 0. Operational tasks and security checks via Unified Agent Execution Engine
         task_analysis = self.agent_engine.understand_task(prompt)
         intent = task_analysis["intent"]
 
-        if intent in (
-            TaskIntent.SECURITY_VIOLATION,
-            TaskIntent.MULTI_STEP_TASK,
-            TaskIntent.DESKTOP_OPERATION,
-            TaskIntent.FILE_OPERATION,
-            TaskIntent.CODE_ANALYSIS,
-        ):
-            plan = self.agent_engine.create_plan(prompt, task_analysis)
-            report = await self.agent_engine.execute_plan(
-                plan,
-                approval_token=approval_token,
-                user_id=user_id,
-            )
-            lines = report.final_output.split("\n")
-            for idx, line in enumerate(lines):
-                yield {"token_index": idx, "text": line + "\n", "is_final": False}
-                await asyncio.sleep(0.01)
+        if intent == TaskIntent.SECURITY_VIOLATION:
             yield {
-                "token_index": len(lines),
+                "event": "activity",
+                "stage": "understanding",
+                "status": "done",
+                "is_final": False,
+                "text": "",
+            }
+            content = f"Security Error: Access Denied. {task_analysis.get('reason', 'Operation restricted by security policy.')}"
+            yield {"event": "token", "token_index": 0, "text": content, "is_final": False}
+            yield {
+                "event": "done",
+                "token_index": 1,
                 "text": "",
                 "is_final": True,
-                "execution_status": report.status,
-                "approval_ids": report.approval_ids,
-                "pending_approvals": report.pending_approvals,
+                "execution_status": "BLOCKED",
                 "verification": {
-                    "execution_status": report.status,
-                    "verified": report.verified,
-                    "summary": report.verification_summary,
-                    "approval_ids": report.approval_ids,
+                    "valid": False,
+                    "method": "workspace_security_guard",
+                    "execution_status": "BLOCKED",
+                    "reason": task_analysis.get("reason", "security_violation"),
                 },
             }
             return
 
-        # Check deterministic arithmetic shortcut
+        # 1. Explicit user-controlled memory commands (Remember / Recall / Forget)
+        # Checked before deterministic math so UUIDs like `Forget c7a8b21d-...` aren't parsed as subtraction
+        explicit_mem = await handle_explicit_memory_command(
+            prompt=prompt,
+            user_id=user_id,
+            memory_service=self.memory_service,
+        )
+        if explicit_mem is not None:
+            yield {
+                "event": "activity",
+                "stage": "understanding",
+                "status": "done",
+                "is_final": False,
+                "text": "",
+            }
+            yield {
+                "event": "activity",
+                "stage": "recalling_context",
+                "status": "done",
+                "detail": f"Memory {explicit_mem.get('action', 'updated')}",
+                "is_final": False,
+                "text": "",
+            }
+            content = explicit_mem["content"]
+            yield {"event": "token", "token_index": 0, "text": content, "is_final": False}
+            yield {
+                "event": "done",
+                "token_index": 1,
+                "text": "",
+                "is_final": True,
+                "is_deterministic": True,
+                "verification": explicit_mem["verification"],
+            }
+            return
+
+        # 2. Deterministic arithmetic shortcut
         if use_deterministic_tools:
             route_res = self.model_router.route_request(prompt)
             if route_res.get("is_deterministic_arithmetic"):
                 det = self.calculator.extract_and_evaluate(prompt)
                 if det:
-                    # Stream precomputed deterministic explanation
+                    yield {
+                        "event": "activity",
+                        "stage": "understanding",
+                        "status": "done",
+                        "is_final": False,
+                        "text": "",
+                    }
+                    yield {
+                        "event": "activity",
+                        "stage": "analyzing_results",
+                        "status": "done",
+                        "is_final": False,
+                        "text": "",
+                    }
                     lines = det["formatted_output"].split("\n")
                     idx = 0
                     for line in lines:
-                        yield {"token_index": idx, "text": line + "\n", "is_final": False}
+                        if is_disconnected is not None and await is_disconnected():
+                            yield {"event": "cancelled", "token_index": idx, "text": "", "is_final": True}
+                            return
+                        yield {"event": "token", "token_index": idx, "text": line + "\n", "is_final": False}
                         idx += 1
                         await asyncio.sleep(0.01)
-                    yield {"token_index": idx, "text": "", "is_final": True}
+                    yield {
+                        "event": "done",
+                        "token_index": idx,
+                        "text": "",
+                        "is_final": True,
+                        "is_deterministic": True,
+                        "verification": {"valid": True, "method": "deterministic_ast_evaluation", "execution_status": "COMPLETE"},
+                    }
                     return
 
-        # Check document grounding & workspace security
-        effective_prompt = prompt
-        effective_system_prompt = system_prompt
+        yield {
+            "event": "activity",
+            "stage": "understanding",
+            "status": "done",
+            "is_final": False,
+            "text": "",
+        }
+
+        # 3. Bounded owner-scoped semantic memory retrieval & untrusted RAG framing
+        memory_ctx = await retrieve_chat_memory_context(
+            prompt=prompt,
+            user_id=user_id,
+            memory_service=self.memory_service,
+        )
+        rag_prompt, rag_system_prompt, rag_sources = format_untrusted_rag_context(
+            prompt=prompt,
+            memories=memory_ctx["memories"],
+            system_prompt=system_prompt,
+        )
+        retrieved_count = len(memory_ctx["memories"])
+        memory_rag_meta: Dict[str, Any] = {
+            "mode": memory_ctx["mode"],
+            "fallback_used": memory_ctx["fallback_used"],
+            "retrieved_count": retrieved_count,
+            "sources": rag_sources,
+        }
+        if memory_ctx.get("reason"):
+            memory_rag_meta["reason"] = memory_ctx["reason"]
+
+        if retrieved_count > 0:
+            yield {
+                "event": "activity",
+                "stage": "recalling_context",
+                "status": "done",
+                "detail": "1 saved memory referenced" if retrieved_count == 1 else f"{retrieved_count} saved memories referenced",
+                "retrieved_count": retrieved_count,
+                "is_final": False,
+                "text": "",
+            }
+
+        if is_disconnected is not None and await is_disconnected():
+            yield {"event": "cancelled", "token_index": 0, "text": "", "is_final": True}
+            return
+
+        # 4. Operational tasks preserve full dynamic tool calling + approval parity
+        if tools_enabled and intent in (
+            TaskIntent.MULTI_STEP_TASK,
+            TaskIntent.DESKTOP_OPERATION,
+            TaskIntent.FILE_OPERATION,
+            TaskIntent.CODE_ANALYSIS,
+        ):
+            stage_for_intent = (
+                "examining_code"
+                if intent == TaskIntent.CODE_ANALYSIS
+                else "reading_files"
+                if intent == TaskIntent.FILE_OPERATION
+                else "performing_action"
+            )
+            yield {
+                "event": "activity",
+                "stage": stage_for_intent,
+                "status": "active",
+                "is_final": False,
+                "text": "",
+            }
+            dynamic_res = await self.agent_engine.execute_dynamic_tool_loop(
+                prompt=rag_prompt,
+                messages=messages,
+                system_prompt=rag_system_prompt,
+                model=model,
+                provider=provider,
+                max_rounds=5,
+                time_budget_sec=60.0,
+                approval_token=approval_token,
+                user_id=user_id,
+            )
+            if is_disconnected is not None and await is_disconnected():
+                yield {"event": "cancelled", "token_index": 0, "text": "", "is_final": True}
+                return
+
+            sanitized_calls = [
+                sanitize_and_bound_tool_output(inv.to_dict())
+                for inv in dynamic_res.invocations
+            ] if dynamic_res.invocations else []
+
+            pending_call = next(
+                (tc for tc in sanitized_calls if tc.get("requires_approval") and tc.get("approval_id")),
+                None,
+            )
+            if dynamic_res.status == "NEEDS_APPROVAL" and pending_call is not None:
+                yield {
+                    "event": "activity",
+                    "stage": stage_for_intent,
+                    "status": "done",
+                    "is_final": False,
+                    "text": "",
+                }
+                yield {
+                    "event": "approval",
+                    "approval": pending_call,
+                    "tool_calls": sanitized_calls,
+                    "execution_status": "NEEDS_APPROVAL",
+                    "is_final": False,
+                    "text": "",
+                }
+                yield {
+                    "event": "done",
+                    "token_index": 0,
+                    "text": "",
+                    "is_final": True,
+                    "execution_status": "NEEDS_APPROVAL",
+                    "tool_calls": sanitized_calls,
+                    "verification": {
+                        "execution_status": "NEEDS_APPROVAL",
+                        "all_tools_verified": dynamic_res.verified,
+                        "summary": dynamic_res.verification_summary,
+                        "memory_rag": memory_rag_meta,
+                    },
+                }
+                return
+
+            yield {
+                "event": "activity",
+                "stage": stage_for_intent,
+                "status": "done" if dynamic_res.verified else "error",
+                "is_final": False,
+                "text": "",
+            }
+            if dynamic_res.verified:
+                yield {
+                    "event": "activity",
+                    "stage": "verifying",
+                    "status": "done",
+                    "is_final": False,
+                    "text": "",
+                }
+            content = dynamic_res.final_content or ""
+            if content:
+                yield {"event": "token", "token_index": 0, "text": content, "is_final": False}
+
+            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+            p_tokens = dynamic_res.prompt_tokens or int(len(prompt.split()) * 1.3)
+            c_tokens = dynamic_res.completion_tokens or int(len(content.split()) * 1.3)
+            await self.repository.save_request_log(
+                prompt=prompt,
+                model_name=model,
+                provider=provider,
+                task_category=str(intent),
+                prompt_tokens=p_tokens,
+                completion_tokens=c_tokens,
+                latency_ms=latency_ms,
+            )
+            yield {
+                "event": "done",
+                "token_index": 1,
+                "text": "",
+                "is_final": True,
+                "execution_status": dynamic_res.status,
+                "tool_calls": sanitized_calls or None,
+                "verification": {
+                    "execution_status": dynamic_res.status,
+                    "all_tools_verified": dynamic_res.verified,
+                    "tool_invocations_count": len(sanitized_calls),
+                    "summary": dynamic_res.verification_summary,
+                    "memory_rag": memory_rag_meta,
+                },
+            }
+            return
+
+        # 5. Document grounding & workspace security
+        effective_prompt = rag_prompt
+        effective_system_prompt = rag_system_prompt
         doc_grounding = await self.document_resolver.resolve_document_grounding(prompt)
 
         if doc_grounding:
             if "security_error" in doc_grounding:
-                yield {"token_index": 0, "text": doc_grounding["security_error"], "is_final": True}
+                yield {"event": "token", "token_index": 0, "text": doc_grounding["security_error"], "is_final": False}
+                yield {
+                    "event": "done",
+                    "token_index": 1,
+                    "text": "",
+                    "is_final": True,
+                    "execution_status": "BLOCKED",
+                    "verification": {"valid": False, "method": "workspace_security_guard", "memory_rag": memory_rag_meta},
+                }
                 return
             elif "missing_file_error" in doc_grounding:
-                yield {"token_index": 0, "text": doc_grounding["missing_file_error"], "is_final": True}
+                yield {"event": "token", "token_index": 0, "text": doc_grounding["missing_file_error"], "is_final": False}
+                yield {
+                    "event": "done",
+                    "token_index": 1,
+                    "text": "",
+                    "is_final": True,
+                    "execution_status": "NOT_FOUND",
+                    "verification": {"valid": False, "method": "workspace_file_check", "memory_rag": memory_rag_meta},
+                }
                 return
             elif "grounded_prefix" in doc_grounding:
+                yield {
+                    "event": "activity",
+                    "stage": "reading_files",
+                    "status": "done",
+                    "is_final": False,
+                    "text": "",
+                }
                 effective_prompt = f"{doc_grounding['grounded_prefix']}\nUser Request: {prompt}"
                 sys_inst = doc_grounding["system_instruction"]
                 effective_system_prompt = f"{effective_system_prompt}\n{sys_inst}" if effective_system_prompt else sys_inst
+
+        # 6. Genuine incremental token streaming via Ollama
+        yield {
+            "event": "activity",
+            "stage": "thinking",
+            "status": "active",
+            "is_final": False,
+            "text": "",
+        }
+
+        accumulated: List[str] = []
+        stream_errored = False
+        stream_cancelled = False
+        last_idx = 0
 
         async for chunk in self.streaming_engine.stream_tokens(
             effective_prompt,
@@ -590,8 +863,74 @@ class StreamingService:
             messages=messages,
             system_prompt=effective_system_prompt,
             max_tokens=max_tokens,
+            is_disconnected=is_disconnected,
         ):
-            yield chunk
+            ev_type = chunk.get("event", "token")
+            last_idx = int(chunk.get("token_index", last_idx))
+            if ev_type == "cancelled":
+                stream_cancelled = True
+                yield chunk
+                break
+            if ev_type == "error":
+                stream_errored = True
+                yield {
+                    "event": "activity",
+                    "stage": "thinking",
+                    "status": "error",
+                    "is_final": False,
+                    "text": "",
+                }
+                yield chunk
+                break
+            if ev_type == "token" and chunk.get("text"):
+                accumulated.append(str(chunk["text"]))
+                yield chunk
+
+        if stream_cancelled or stream_errored:
+            return
+
+        full_text = "".join(accumulated)
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        p_tokens = int(len(prompt.split()) * 1.3)
+        c_tokens = int(len(full_text.split()) * 1.3)
+        try:
+            await self.repository.save_request_log(
+                prompt=prompt,
+                model_name=model,
+                provider=provider,
+                task_category="Conversation",
+                prompt_tokens=p_tokens,
+                completion_tokens=c_tokens,
+                latency_ms=latency_ms,
+            )
+        except Exception as log_exc:
+            logger.warning("streaming_log_persist_failed", error_type=type(log_exc).__name__)
+
+        yield {
+            "event": "activity",
+            "stage": "thinking",
+            "status": "done",
+            "is_final": False,
+            "text": "",
+        }
+        yield {
+            "event": "activity",
+            "stage": "preparing_answer",
+            "status": "done",
+            "is_final": False,
+            "text": "",
+        }
+        yield {
+            "event": "done",
+            "token_index": last_idx + 1,
+            "text": "",
+            "is_final": True,
+            "execution_status": "COMPLETE",
+            "verification": {
+                "execution_status": "COMPLETE",
+                "memory_rag": memory_rag_meta,
+            },
+        }
 
 
 class BenchmarkService:

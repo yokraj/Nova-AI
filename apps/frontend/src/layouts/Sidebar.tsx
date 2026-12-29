@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
@@ -17,7 +17,10 @@ import {
   X,
 } from 'lucide-react';
 import redPandaImg from '@/assets/red-panda-core.jpg';
-import { conversationApiService } from '@/services/api/conversationApiService';
+import {
+  conversationApiService,
+  type ConversationSearchApiItem,
+} from '@/services/api/conversationApiService';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { cn } from '@/utils/cn';
 
@@ -51,6 +54,8 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 
+const SIDEBAR_PAGE_SIZE = 20;
+
 export const Sidebar: React.FC<SidebarProps> = ({
   collapsed,
   onToggleCollapse,
@@ -61,42 +66,136 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const { user } = useAuthStore();
   const [recentConversations, setRecentConversations] = useState<RecentConversation[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<ConversationSearchApiItem[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [hasMoreConversations, setHasMoreConversations] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const searchSeqRef = useRef(0);
 
   useEffect(() => {
     let mounted = true;
     async function fetchRecent() {
       try {
-        const list = await conversationApiService.listConversations();
+        const list = await conversationApiService.listConversations(SIDEBAR_PAGE_SIZE, 0);
         if (mounted && Array.isArray(list)) {
-          setRecentConversations(
-            list.slice(0, 20).map((c) => ({ id: c.id, title: c.title || 'New chat' }))
-          );
+          const seen = new Set<string>();
+          const unique = list
+            .filter((c) => {
+              if (!c?.id || seen.has(c.id)) return false;
+              seen.add(c.id);
+              return true;
+            })
+            .map((c) => ({ id: c.id, title: c.title || 'New chat' }));
+          setRecentConversations(unique);
+          setHasMoreConversations(list.length === SIDEBAR_PAGE_SIZE);
         }
       } catch {
-        if (mounted) setRecentConversations([]);
+        if (mounted) {
+          setRecentConversations([]);
+          setHasMoreConversations(false);
+        }
       }
     }
     void fetchRecent();
+    const onUpdated = () => {
+      void fetchRecent();
+    };
+    window.addEventListener('nova:conversations-updated', onUpdated);
     return () => {
       mounted = false;
+      window.removeEventListener('nova:conversations-updated', onUpdated);
     };
   }, []);
 
-  const filteredConversations = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return recentConversations;
-    return recentConversations.filter((c) => c.title.toLowerCase().includes(q));
-  }, [recentConversations, searchQuery]);
+  const handleLoadMoreConversations = async () => {
+    if (loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const nextOffset = recentConversations.length;
+      const page = await conversationApiService.listConversations(SIDEBAR_PAGE_SIZE, nextOffset);
+      if (Array.isArray(page) && page.length > 0) {
+        setRecentConversations((prev) => {
+          const seen = new Set(prev.map((c) => c.id));
+          const additions = page
+            .filter((c) => c?.id && !seen.has(c.id))
+            .map((c) => ({ id: c.id, title: c.title || 'New chat' }));
+          return [...prev, ...additions];
+        });
+        setHasMoreConversations(page.length === SIDEBAR_PAGE_SIZE);
+      } else {
+        setHasMoreConversations(false);
+      }
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  // Debounced owner-scoped global search across all persisted titles & message contents
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      searchSeqRef.current += 1;
+      setSearchResults([]);
+      setIsSearching(false);
+      return;
+    }
+
+    const seq = ++searchSeqRef.current;
+    setIsSearching(true);
+    const timer = window.setTimeout(() => {
+      void conversationApiService
+        .searchConversations(q, 20)
+        .then((rows) => {
+          if (seq !== searchSeqRef.current) return;
+          const seen = new Set<string>();
+          const unique = rows.filter((r) => {
+            if (!r?.id || seen.has(r.id)) return false;
+            seen.add(r.id);
+            return true;
+          });
+          setSearchResults(unique);
+        })
+        .catch(() => {
+          if (seq === searchSeqRef.current) setSearchResults([]);
+        })
+        .finally(() => {
+          if (seq === searchSeqRef.current) setIsSearching(false);
+        });
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery]);
+
+  const isSearchActive = searchQuery.trim().length > 0;
+
+  const formatResultDate = (iso: string) => {
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return '';
+    return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  };
 
   const handleNewConversation = (isMobile = false) => {
+    try {
+      sessionStorage.removeItem('nova:pending-select-conversation');
+    } catch {
+      // Ignore storage access errors
+    }
     window.dispatchEvent(new CustomEvent('nova:new-conversation'));
     navigate('/chat');
     if (isMobile) onCloseMobile?.();
   };
 
   const handleSelectConversation = (convId: string, isMobile = false) => {
-    window.dispatchEvent(new CustomEvent('nova:select-conversation', { detail: { id: convId } }));
+    try {
+      // Persist target conversation ID (non-sensitive UUID only) so ChatPage receives it even if not yet mounted
+      sessionStorage.setItem('nova:pending-select-conversation', convId);
+    } catch {
+      // Ignore storage access errors
+    }
     navigate('/chat');
+    window.dispatchEvent(new CustomEvent('nova:select-conversation', { detail: { id: convId } }));
     if (isMobile) onCloseMobile?.();
   };
 
@@ -216,23 +315,58 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {!collapsed && (
             <div className="pt-3 border-t border-white/[0.06] space-y-1">
               <div className="px-2.5 pb-1 text-[11px] font-medium text-neutral-500">
-                Recent
+                {isSearchActive ? (isSearching ? 'Searching...' : 'Search results') : 'Recent'}
               </div>
-              {filteredConversations.length === 0 ? (
-                <div className="px-2.5 text-xs text-neutral-500">
-                  {searchQuery ? 'No matching chats' : 'No saved chats yet'}
-                </div>
+              {isSearchActive ? (
+                isSearching && searchResults.length === 0 ? (
+                  <div className="px-2.5 text-xs text-neutral-500">Searching all chats...</div>
+                ) : searchResults.length === 0 ? (
+                  <div className="px-2.5 text-xs text-neutral-500">No matching chats</div>
+                ) : (
+                  searchResults.map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => handleSelectConversation(r.id, false)}
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-white/[0.06] cursor-pointer transition-colors space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[13px] text-neutral-200 truncate">{r.title}</span>
+                        <span className="text-[10px] text-neutral-500 shrink-0">
+                          {formatResultDate(r.updatedAt || r.createdAt)}
+                        </span>
+                      </div>
+                      {r.matchedIn === 'message' && r.snippet && (
+                        <div className="text-[11px] text-neutral-500 truncate">{r.snippet}</div>
+                      )}
+                    </button>
+                  ))
+                )
+              ) : recentConversations.length === 0 ? (
+                <div className="px-2.5 text-xs text-neutral-500">No saved chats yet</div>
               ) : (
-                filteredConversations.map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => handleSelectConversation(c.id, false)}
-                    className="w-full text-left px-2.5 py-1.5 rounded-lg text-[13px] text-neutral-300 hover:text-white hover:bg-white/[0.06] truncate cursor-pointer transition-colors"
-                  >
-                    {c.title}
-                  </button>
-                ))
+                <>
+                  {recentConversations.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => handleSelectConversation(c.id, false)}
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-[13px] text-neutral-300 hover:text-white hover:bg-white/[0.06] truncate cursor-pointer transition-colors"
+                    >
+                      {c.title}
+                    </button>
+                  ))}
+                  {hasMoreConversations && (
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadMoreConversations()}
+                      disabled={loadingMore}
+                      className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-neutral-400 hover:text-neutral-100 hover:bg-white/[0.05] cursor-pointer disabled:opacity-50 transition-colors"
+                    >
+                      {loadingMore ? 'Loading older chats...' : 'Load older chats'}
+                    </button>
+                  )}
+                </>
               )}
             </div>
           )}

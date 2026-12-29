@@ -78,15 +78,28 @@ export class BackendAuthManager {
   private async fetchWithTimeout(
     url: string,
     init: RequestInit,
-    timeoutMs: number
+    timeoutMs: number,
+    externalSignal?: AbortSignal
   ): Promise<Response> {
     const controller = new AbortController();
+    let onExternalAbort: (() => void) | undefined;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        onExternalAbort = () => controller.abort();
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
     try {
       return await this.fetchImpl(url, { ...init, signal: controller.signal });
     } finally {
       clearTimeout(timer);
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
@@ -248,7 +261,7 @@ export class BackendAuthManager {
   async fetchWithAuth(
     relativePath: string,
     init: RequestInit = {},
-    options?: { timeoutMs?: number }
+    options?: { timeoutMs?: number; signal?: AbortSignal }
   ): Promise<Response> {
     if (typeof relativePath !== 'string' || !relativePath.startsWith('/')) {
       throw new Error('fetchWithAuth requires a relative path starting with "/".');
@@ -258,6 +271,7 @@ export class BackendAuthManager {
       typeof options?.timeoutMs === 'number' && options.timeoutMs > 0
         ? options.timeoutMs
         : this.timeoutMs;
+    const externalSignal = options?.signal;
     const makeHeaders = (token: string | null): Record<string, string> => {
       const base = (init.headers && typeof init.headers === 'object' && !Array.isArray(init.headers))
         ? { ...(init.headers as Record<string, string>) }
@@ -271,22 +285,24 @@ export class BackendAuthManager {
     const firstRes = await this.fetchWithTimeout(
       url,
       { ...init, headers: makeHeaders(this.accessToken) },
-      timeoutMs
+      timeoutMs,
+      externalSignal
     );
 
-    if (firstRes.status === 403 || firstRes.status !== 401) {
+    if (externalSignal?.aborted || firstRes.status === 403 || firstRes.status !== 401) {
       return firstRes;
     }
 
     const refreshed = await this.refresh();
-    if (!refreshed || !this.accessToken) {
+    if (externalSignal?.aborted || !refreshed || !this.accessToken) {
       return firstRes;
     }
 
     return this.fetchWithTimeout(
       url,
       { ...init, headers: makeHeaders(this.accessToken) },
-      timeoutMs
+      timeoutMs,
+      externalSignal
     );
   }
 

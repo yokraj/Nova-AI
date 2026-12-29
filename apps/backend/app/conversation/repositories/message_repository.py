@@ -55,7 +55,7 @@ class MessageRepository(IMessageRepository):
         """
         stmt = select(Message).where(Message.id == message_id)
         result = await self.session.execute(stmt)
-        return result.scalar_or_none()
+        return result.scalar_one_or_none()
 
     async def list_by_conversation(self, conversation_id: uuid.UUID) -> List[Message]:
         """Retrieves all message records associated with conversation thread.
@@ -122,7 +122,7 @@ class MessageRepository(IMessageRepository):
             .limit(1)
         )
         result = await self.session.execute(stmt)
-        return result.scalar_or_none()
+        return result.scalar_one_or_none()
 
     async def paginate(self, conversation_id: uuid.UUID, limit: int, offset: int) -> List[Message]:
         """Retrieves paginated messages thread records.
