@@ -32,8 +32,8 @@ from app.security.workspace_guard import WorkspaceSecurityGuard
 logger = structlog.get_logger("browser_workflow")
 
 AUTH_TEXT_PATTERNS = (
-    r"\bsign\s+in\b",
-    r"\blog\s+in\b",
+    r"\b(?:please\s+)?sign\s+in\s+to\s+continue\b",
+    r"\b(?:please\s+)?log\s+in\s+to\s+continue\b",
     r"\bsession\s+expired\b",
     r"\bplease\s+authenticate\b",
     r"\benter\s+(?:your\s+)?password\b",
@@ -43,9 +43,10 @@ AUTH_TEXT_PATTERNS = (
     r"\bverification\s+code\b",
     r"\bcaptcha\b",
     r"\bverify\s+you\s+are\s+human\b",
+    r"\btype\s+the\s+characters\s+you\s+see\b",
 )
 
-AUTH_URL_HINTS = ("/login", "/signin", "/auth", "/oauth", "/sso", "/checkpoint", "/challenge")
+AUTH_URL_HINTS = ("/login", "/signin", "/auth", "/oauth", "/sso", "/checkpoint", "/challenge", "/validatecaptcha")
 
 CONSEQUENTIAL_KEYWORDS = (
     "submit",
@@ -109,6 +110,7 @@ class BrowserWorkflowExecution:
     owner_user_id: str
     agent_plan_id: Optional[str] = None
     scheduled_run_id: Optional[str] = None
+    mode: str = "linear"  # "linear" | "adaptive"
     state: BrowserWorkflowState = BrowserWorkflowState.PENDING
     steps: List[BrowserWorkflowStep] = field(default_factory=list)
     current_step_index: int = 0
@@ -354,6 +356,7 @@ class BrowserWorkflowExecutor:
         self._workflows: Dict[str, BrowserWorkflowExecution] = {}
         self._pause_requested: Dict[str, bool] = {}
         self._cancel_requested: Dict[str, bool] = {}
+        self._adaptive_events: Dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
         self._in_flight: set[str] = set()
 
     def _assert_owner(self, wf: BrowserWorkflowExecution, user_id: str) -> None:
@@ -374,6 +377,7 @@ class BrowserWorkflowExecutor:
                 "owner_user_id": wf.owner_user_id,
                 "agent_plan_id": wf.agent_plan_id,
                 "scheduled_run_id": wf.scheduled_run_id,
+                "mode": wf.mode,
                 "current_step_index": wf.current_step_index,
                 "pending_approval_id": wf.pending_approval_id,
                 "pending_action_preview": wf.pending_action_preview,
@@ -423,6 +427,7 @@ class BrowserWorkflowExecutor:
             owner_user_id=owner,
             agent_plan_id=refs.get("agent_plan_id"),
             scheduled_run_id=refs.get("scheduled_run_id"),
+            mode=str(refs.get("mode") or "linear"),
             state=restored_state,
             steps=steps,
             current_step_index=int(refs.get("current_step_index", 0)),
@@ -490,11 +495,17 @@ class BrowserWorkflowExecutor:
         steps: Optional[List[BrowserWorkflowStep]] = None,
         agent_plan_id: Optional[str] = None,
         scheduled_run_id: Optional[str] = None,
+        adaptive: bool = False,
     ) -> BrowserWorkflowExecution:
         if not user_id:
             raise ValueError("Authenticated user_id is required to create a browser workflow.")
         wf_id = f"bwf_{uuid.uuid4().hex[:12]}"
-        planned = steps if steps is not None else plan_browser_task(goal)
+        if adaptive:
+            planned: List[BrowserWorkflowStep] = []
+            mode = "adaptive"
+        else:
+            planned = steps if steps is not None else plan_browser_task(goal)
+            mode = "linear"
         for s in planned:
             if not s.preview:
                 s.preview = _build_preview(s.tool_name, s.arguments, s.description)
@@ -504,6 +515,7 @@ class BrowserWorkflowExecutor:
             owner_user_id=user_id,
             agent_plan_id=agent_plan_id,
             scheduled_run_id=scheduled_run_id,
+            mode=mode,
             state=BrowserWorkflowState.PENDING,
             steps=planned,
         )
@@ -518,6 +530,9 @@ class BrowserWorkflowExecutor:
         if not wf:
             raise KeyError(f"Workflow '{workflow_id}' not found.")
         self._pause_requested[workflow_id] = True
+        evs = self._adaptive_events.get(workflow_id)
+        if evs:
+            evs[1].set()
         if wf.state in (BrowserWorkflowState.PENDING, BrowserWorkflowState.RUNNING):
             wf.state = BrowserWorkflowState.PAUSED
             self._save_checkpoint(wf)
@@ -528,6 +543,9 @@ class BrowserWorkflowExecutor:
         if not wf:
             raise KeyError(f"Workflow '{workflow_id}' not found.")
         self._cancel_requested[workflow_id] = True
+        evs = self._adaptive_events.get(workflow_id)
+        if evs:
+            evs[0].set()
         if wf.state not in (BrowserWorkflowState.COMPLETED, BrowserWorkflowState.CANCELLED):
             wf.state = BrowserWorkflowState.CANCELLED
             wf.recovery_explanation = "Workflow cancelled by user."
@@ -542,6 +560,9 @@ class BrowserWorkflowExecutor:
         approval_tokens: Optional[Dict[str, str]] = None,
         agent_plan_id: Optional[str] = None,
         scheduled_run_id: Optional[str] = None,
+        adaptive: bool = False,
+        decider: Optional[Any] = None,
+        max_steps: int = 8,
     ) -> BrowserWorkflowExecution:
         wf = self.create_workflow(
             goal=goal,
@@ -549,8 +570,37 @@ class BrowserWorkflowExecutor:
             steps=steps,
             agent_plan_id=agent_plan_id,
             scheduled_run_id=scheduled_run_id,
+            adaptive=adaptive,
         )
-        return await self._run_from_current(wf, approval_tokens=approval_tokens or {})
+        return await self._run_from_current(
+            wf,
+            approval_tokens=approval_tokens or {},
+            decider=decider,
+            max_steps=max_steps,
+        )
+
+    async def start_adaptive(
+        self,
+        goal: str,
+        user_id: str,
+        approval_tokens: Optional[Dict[str, str]] = None,
+        agent_plan_id: Optional[str] = None,
+        scheduled_run_id: Optional[str] = None,
+        decider: Optional[Any] = None,
+        max_steps: int = 8,
+    ) -> BrowserWorkflowExecution:
+        """Starts a durable V2.0-B adaptive observe->reason->act->verify browser workflow."""
+        return await self.start(
+            goal=goal,
+            user_id=user_id,
+            steps=None,
+            approval_tokens=approval_tokens,
+            agent_plan_id=agent_plan_id,
+            scheduled_run_id=scheduled_run_id,
+            adaptive=True,
+            decider=decider,
+            max_steps=max_steps,
+        )
 
     async def resume(
         self,
@@ -558,6 +608,8 @@ class BrowserWorkflowExecutor:
         user_id: str,
         approval_tokens: Optional[Dict[str, str]] = None,
         approval_token: Optional[str] = None,
+        decider: Optional[Any] = None,
+        max_steps: int = 8,
     ) -> BrowserWorkflowExecution:
         wf = self.load_workflow(workflow_id, user_id)
         if not wf:
@@ -583,7 +635,12 @@ class BrowserWorkflowExecutor:
                 if rec and rec.status.value == "APPROVED":
                     tokens[cur_step.step_id] = wf.pending_approval_id
 
-        return await self._run_from_current(wf, approval_tokens=tokens)
+        return await self._run_from_current(
+            wf,
+            approval_tokens=tokens,
+            decider=decider,
+            max_steps=max_steps,
+        )
 
     async def _observe_and_check_auth(self, wf: BrowserWorkflowExecution) -> Optional[Dict[str, str]]:
         obs_res = await self.tools.execute_tool("browser_observe", {}, user_id=wf.owner_user_id)
@@ -596,6 +653,8 @@ class BrowserWorkflowExecutor:
         self,
         wf: BrowserWorkflowExecution,
         approval_tokens: Dict[str, str],
+        decider: Optional[Any] = None,
+        max_steps: int = 8,
     ) -> BrowserWorkflowExecution:
         if wf.workflow_id in self._in_flight or wf.state in (
             BrowserWorkflowState.COMPLETED,
@@ -611,6 +670,33 @@ class BrowserWorkflowExecutor:
         self._save_checkpoint(wf)
 
         try:
+            # Strict routing: adaptive workflows NEVER fall back silently to the legacy fixed linear runner.
+            if wf.mode == "adaptive":
+                from app.ai.automation.adaptive_browser_agent import AdaptiveBrowserAgent
+
+                cancel_ev = asyncio.Event()
+                pause_ev = asyncio.Event()
+                if self._cancel_requested.get(wf.workflow_id):
+                    cancel_ev.set()
+                if self._pause_requested.get(wf.workflow_id):
+                    pause_ev.set()
+                self._adaptive_events[wf.workflow_id] = (cancel_ev, pause_ev)
+                try:
+                    agent = AdaptiveBrowserAgent(
+                        tool_registry=self.tools,
+                        decider=decider,
+                        max_steps=max_steps,
+                        on_checkpoint=self._save_checkpoint,
+                    )
+                    return await agent.run(
+                        wf,
+                        approval_tokens=approval_tokens,
+                        cancel_event=cancel_ev,
+                        pause_event=pause_ev,
+                    )
+                finally:
+                    self._adaptive_events.pop(wf.workflow_id, None)
+
             return await self._execute_loop(wf, approval_tokens)
         finally:
             self._in_flight.discard(wf.workflow_id)

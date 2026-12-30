@@ -251,7 +251,88 @@ class AdaptiveBrowserAgent:
         wf.state = BrowserWorkflowState.RUNNING
         self._checkpoint(wf)
 
-        for step_num in range(1, self.max_steps + 1):
+        # Restore compact history from previously completed steps (preserves context across approval/auth resume)
+        for prev_idx, prev_step in enumerate(wf.steps, start=1):
+            if prev_step.status == "completed":
+                prev_res = prev_step.result if isinstance(prev_step.result, dict) else {}
+                history.append({
+                    "step": prev_idx,
+                    "action": prev_step.tool_name,
+                    "arguments": redact_secrets(prev_step.arguments),
+                    "success": True,
+                    "delta": prev_res.get("verified_delta"),
+                    "url_after": prev_res.get("url_after", ""),
+                })
+                action_sig = _action_signature(prev_step.tool_name, prev_step.arguments, str(prev_res.get("url_after", "")))
+                action_counts[action_sig] = action_counts.get(action_sig, 0) + 1
+
+        # If resuming a previously blocked AWAITING_APPROVAL step, execute THAT exact step once first
+        if wf.steps and wf.steps[-1].status == "blocked":
+            blocked_step = wf.steps[-1]
+            step_token = tokens.get(blocked_step.step_id) or tokens.get(blocked_step.tool_name) or blocked_step.approval_id
+            if not step_token:
+                wf.state = BrowserWorkflowState.AWAITING_APPROVAL
+                wf.pending_approval_id = blocked_step.approval_id
+                wf.pending_action_preview = blocked_step.preview
+                self._checkpoint(wf)
+                return wf
+
+            ok_pre, msg_pre = approval_manager.verify_approval(
+                approval_token=step_token,
+                tool_name=blocked_step.tool_name,
+                arguments=blocked_step.arguments,
+                user_id=wf.owner_user_id,
+            )
+            if not ok_pre:
+                wf.state = BrowserWorkflowState.AWAITING_APPROVAL
+                wf.pending_approval_id = step_token
+                wf.pending_action_preview = blocked_step.preview
+                wf.recovery_explanation = f"Approval required or invalid for '{blocked_step.tool_name}': {msg_pre}"
+                self._checkpoint(wf)
+                return wf
+
+            obs_before_resumed = await self._observe(wf.owner_user_id)
+            exec_res = await self.tools.execute_tool(
+                name=blocked_step.tool_name,
+                arguments=blocked_step.arguments,
+                approval_token=step_token,
+                user_id=wf.owner_user_id,
+            )
+            tokens.pop(blocked_step.step_id, None)
+            tokens.pop(blocked_step.tool_name, None)
+            blocked_step.approval_id = None
+            blocked_step.attempts += 1
+
+            if not exec_res.success:
+                blocked_step.status = "failed"
+                blocked_step.error = exec_res.error or "EXECUTION_FAILED"
+                wf.state = BrowserWorkflowState.FAILED
+                wf.recovery_explanation = f"Approved step '{blocked_step.step_id}' ({blocked_step.tool_name}) failed: {blocked_step.error}"
+                self._checkpoint(wf)
+                return wf
+
+            obs_after_resumed = await self._observe(wf.owner_user_id)
+            delta = _verify_page_delta(obs_before_resumed, obs_after_resumed)
+            blocked_step.status = "completed"
+            blocked_step.result = {
+                "output": redact_secrets(exec_res.output) if isinstance(exec_res.output, dict) else {"value": exec_res.output},
+                "verified_delta": delta,
+                "url_after": obs_after_resumed.get("url", ""),
+                "title_after": obs_after_resumed.get("title", ""),
+            }
+            history.append({
+                "step": len(wf.steps),
+                "action": blocked_step.tool_name,
+                "arguments": redact_secrets(blocked_step.arguments),
+                "success": True,
+                "delta": delta,
+                "url_after": obs_after_resumed.get("url", ""),
+            })
+            wf.current_step_index = len(wf.steps)
+            self._checkpoint(wf)
+
+        start_step_num = len(wf.steps) + 1
+        for step_num in range(start_step_num, self.max_steps + 1):
             if cancel_event and cancel_event.is_set():
                 wf.state = BrowserWorkflowState.CANCELLED
                 wf.recovery_explanation = "Adaptive browser run cancelled by user."

@@ -260,6 +260,66 @@ async def execute_approved_tool(
         )
 
     registry = _get_shared_approval_registry()
+
+    # If this approval belongs to an adaptive BrowserWorkflowExecutor run ([bwf_xxx:astep_y] ...),
+    # delegate EXCLUSIVELY to executor.resume() so the approved step executes EXACTLY ONCE and
+    # the same adaptive workflow automatically continues with preserved history & checkpoints.
+    import re as _re
+    wf_match = _re.match(r"^\[(bwf_[a-f0-9]+):([^\]]+)\]", record.action_description or "")
+    if wf_match:
+        from app.ai.automation.browser_workflow import BrowserWorkflowExecutor, BrowserWorkflowState
+
+        wf_id = wf_match.group(1)
+        step_id = wf_match.group(2)
+        bw_exec = BrowserWorkflowExecutor.get_instance(tool_registry=registry)
+        t0 = __import__("time").perf_counter()
+        wf = await bw_exec.resume(
+            workflow_id=wf_id,
+            user_id=user_id,
+            approval_tokens={step_id: approval_id},
+            approval_token=approval_id,
+        )
+        dur = round(__import__("time").perf_counter() - t0, 4)
+        summary_text = ""
+        if wf.extracted_results and isinstance(wf.extracted_results[-1], dict):
+            summary_text = str(wf.extracted_results[-1].get("summary") or "")
+        if wf.state == BrowserWorkflowState.FAILED:
+            return {
+                "status": "FAILED",
+                "approval_id": approval_id,
+                "workflow_id": wf_id,
+                "workflow_state": wf.state.value,
+                "tool_name": record.tool_name,
+                "verified": False,
+                "error": wf.recovery_explanation or "ADAPTIVE_WORKFLOW_FAILED",
+                "duration_seconds": dur,
+            }
+        pending_tool_name = ""
+        if wf.pending_approval_id:
+            for _s in wf.steps:
+                if _s.approval_id == wf.pending_approval_id:
+                    pending_tool_name = _s.tool_name
+                    break
+        return {
+            "status": "COMPLETED",
+            "approval_id": approval_id,
+            "workflow_id": wf_id,
+            "workflow_state": wf.state.value,
+            "tool_name": record.tool_name,
+            "verified": wf.state in (BrowserWorkflowState.COMPLETED, BrowserWorkflowState.AWAITING_APPROVAL, BrowserWorkflowState.AWAITING_AUTH),
+            "pending_approval_id": wf.pending_approval_id,
+            "output": {
+                "workflow_id": wf_id,
+                "workflow_state": wf.state.value,
+                "summary": summary_text or wf.auth_prompt or wf.recovery_explanation or "",
+                "steps_completed": sum(1 for s in wf.steps if s.status == "completed"),
+                "pending_approval_id": wf.pending_approval_id,
+                "pending_tool_name": pending_tool_name,
+                "pending_action_preview": wf.pending_action_preview,
+            },
+            "duration_seconds": dur,
+        }
+
     # Atomic single-use validation + SHA-256 args hash verification + execution + verification
     result = await registry.execute_tool(
         name=record.tool_name,

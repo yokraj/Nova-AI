@@ -252,10 +252,44 @@ class AgentExecutionEngine:
                 "entities": {"expression": math_match.group(1)},
             }
 
-        # 4. Browser workflow detection (URLs or explicit browser actions)
-        if re.search(r"https?://", p_lower) or any(
-            kw in p_lower for kw in ["open website", "navigate to", "browser tab", "fill form", "extract page"]
-        ):
+        # 4. Browser workflow detection (URLs, web shopping/research, or natural browser follow-ups)
+        _browser_phrases = (
+            "open website",
+            "navigate to",
+            "browser tab",
+            "fill form",
+            "extract page",
+            "inspect page",
+            "describe the page",
+            "webpage",
+            "web page",
+            "click the",
+            "click link",
+            "go back",
+            "scroll down",
+            "scroll up",
+            "search amazon",
+            "amazon india",
+            "amazon.in",
+            "search flipkart",
+            "flipkart",
+            "find laptops on",
+            "find products on",
+            "filter laptops",
+            "filter products",
+            "compare these products",
+            "open the first product",
+            "open the second product",
+            "open the third product",
+            "inspect another product",
+            "check its specifications",
+            "specifications and price",
+        )
+        _has_browser_action_with_target = bool(
+            re.search(r"\b(?:click|scroll|inspect|open|browse|search)\b", p_lower)
+            and re.search(r"\b(?:link|page|site|website|browser|tab|form|product|amazon|laptop|listing|filter)\b", p_lower)
+        )
+        if re.search(r"https?://", p_lower) or any(kw in p_lower for kw in _browser_phrases) or _has_browser_action_with_target:
             return {
                 "intent": TaskIntent.BROWSER_WORKFLOW,
                 "entities": {"goal": p},

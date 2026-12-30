@@ -810,6 +810,122 @@ class StreamingService:
             yield {"event": "cancelled", "token_index": 0, "text": "", "is_final": True}
             return
 
+        # 3b. Adaptive Browser Agent (V2.0-B): route general browser goals through BrowserWorkflowExecutor.start_adaptive()
+        # Direct single-tool prompts (e.g. "Call only browser_observe") still flow to dynamic_tool_engine below (V2.0-A parity).
+        _p_low = (prompt or "").lower()
+        _explicit_single_browser_tool = any(
+            t in _p_low
+            for t in ("browser_observe", "browser_click", "browser_type", "browser_scroll", "browser_press_key", "browser_wait")
+        )
+        if (
+            tools_enabled
+            and intent == TaskIntent.BROWSER_WORKFLOW
+            and not _explicit_single_browser_tool
+            and user_id
+        ):
+            from app.ai.automation.browser_workflow import BrowserWorkflowExecutor, BrowserWorkflowState
+
+            yield {
+                "event": "activity",
+                "stage": "performing_action",
+                "status": "active",
+                "is_final": False,
+                "text": "",
+            }
+            bw_exec = BrowserWorkflowExecutor.get_instance(tool_registry=self.agent_engine.tools)
+            wf = await bw_exec.start_adaptive(
+                goal=prompt,
+                user_id=user_id,
+                approval_tokens={"browser_navigate": approval_token} if approval_token else None,
+            )
+            if is_disconnected is not None and await is_disconnected():
+                bw_exec.cancel(wf.workflow_id, user_id)
+                yield {"event": "cancelled", "token_index": 0, "text": "", "is_final": True}
+                return
+
+            yield {
+                "event": "activity",
+                "stage": "performing_action",
+                "status": "done",
+                "is_final": False,
+                "text": "",
+            }
+
+            if wf.state == BrowserWorkflowState.AWAITING_APPROVAL and wf.pending_approval_id:
+                blocked = wf.steps[-1] if wf.steps else None
+                pending_call = {
+                    "call_id": blocked.step_id if blocked else "astep_1",
+                    "tool_name": blocked.tool_name if blocked else "browser_navigate",
+                    "arguments": blocked.arguments if blocked else {},
+                    "requires_approval": True,
+                    "approval_id": wf.pending_approval_id,
+                    "workflow_id": wf.workflow_id,
+                    "mode": wf.mode,
+                    "action_description": wf.pending_action_preview or wf.goal,
+                }
+                yield {
+                    "event": "approval",
+                    "approval": pending_call,
+                    "tool_calls": [pending_call],
+                    "execution_status": "NEEDS_APPROVAL",
+                    "is_final": False,
+                    "text": "",
+                }
+                yield {
+                    "event": "done",
+                    "token_index": 0,
+                    "text": "",
+                    "is_final": True,
+                    "execution_status": "NEEDS_APPROVAL",
+                    "tool_calls": [pending_call],
+                    "verification": {
+                        "execution_status": "NEEDS_APPROVAL",
+                        "workflow_id": wf.workflow_id,
+                        "mode": wf.mode,
+                        "all_tools_verified": False,
+                        "summary": f"Adaptive workflow {wf.workflow_id} paused awaiting approval for {pending_call['tool_name']}.",
+                        "memory_rag": memory_rag_meta,
+                    },
+                }
+                return
+
+            if wf.state == BrowserWorkflowState.COMPLETED:
+                last_summary = (
+                    wf.extracted_results[-1].get("summary", "")
+                    if wf.extracted_results and isinstance(wf.extracted_results[-1], dict)
+                    else ""
+                )
+                reply_text = last_summary or f"Completed adaptive browser workflow ({wf.workflow_id}) in {len(wf.steps)} step(s)."
+                exec_status = "COMPLETE"
+            elif wf.state == BrowserWorkflowState.AWAITING_AUTH:
+                reply_text = wf.auth_prompt or "Authentication or verification required in Chrome before continuing."
+                exec_status = "AWAITING_AUTH"
+            elif wf.state == BrowserWorkflowState.CANCELLED:
+                reply_text = wf.recovery_explanation or "Adaptive browser workflow cancelled."
+                exec_status = "CANCELLED"
+            else:
+                reply_text = wf.recovery_explanation or f"Adaptive browser workflow stopped ({wf.state.value})."
+                exec_status = "FAILED"
+
+            yield {"event": "token", "token_index": 0, "text": reply_text, "is_final": False}
+            yield {
+                "event": "done",
+                "token_index": 1,
+                "text": "",
+                "is_final": True,
+                "execution_status": exec_status,
+                "tool_calls": [s.to_dict() for s in wf.steps],
+                "verification": {
+                    "execution_status": exec_status,
+                    "workflow_id": wf.workflow_id,
+                    "mode": wf.mode,
+                    "all_tools_verified": wf.state == BrowserWorkflowState.COMPLETED,
+                    "summary": reply_text[:300],
+                    "memory_rag": memory_rag_meta,
+                },
+            }
+            return
+
         # 4. Operational tasks preserve full dynamic tool calling + approval parity
         if tools_enabled and intent in (
             TaskIntent.MULTI_STEP_TASK,

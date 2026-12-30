@@ -402,6 +402,56 @@ export function useConversation() {
             formatNativeResultMarkdown(ipcRes.nativeResult),
             owningConvId
           );
+          const rd = ipcRes.nativeResult.resultData || {};
+          if (
+            rd.workflow_state === 'AWAITING_APPROVAL' &&
+            typeof rd.pending_approval_id === 'string' &&
+            rd.pending_approval_id
+          ) {
+            const nextApprovalId = rd.pending_approval_id;
+            const nextToolName =
+              typeof rd.pending_tool_name === 'string' && rd.pending_tool_name
+                ? rd.pending_tool_name
+                : 'browser_action';
+            const preview =
+              typeof rd.pending_action_preview === 'string' && rd.pending_action_preview.trim()
+                ? rd.pending_action_preview.trim()
+                : `Execute ${nextToolName} in Chrome?`;
+            const convMatchId = owningConvId ?? convState.activeConversationId;
+            convState.setConversations((prev) =>
+              prev.map((c) => {
+                if (c.id !== convMatchId) return c;
+                return {
+                  ...c,
+                  messages: c.messages.map((m) => {
+                    if (m.id !== msgId) return m;
+                    const existing = m.blocks || [];
+                    const blockId = `b-appr-${nextApprovalId}`;
+                    if (existing.some((b) => b.id === blockId)) return m;
+                    return {
+                      ...m,
+                      blocks: [
+                        ...existing,
+                        {
+                          id: blockId,
+                          type: 'approval',
+                          approvalData: {
+                            id: nextApprovalId,
+                            title: preview,
+                            actionType: `${nextToolName}:action`,
+                            riskLevel: 'MEDIUM',
+                            status: 'pending',
+                            toolName: nextToolName,
+                            toolAction: 'action',
+                          },
+                        },
+                      ],
+                    };
+                  }),
+                };
+              })
+            );
+          }
         } else if (ipcRes.ok) {
           updateApprovalBlockStatus(msgId, approvalId, 'approved', owningConvId);
           appendSingleResultBlock(

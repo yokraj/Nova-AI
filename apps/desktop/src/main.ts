@@ -991,7 +991,8 @@ function registerIpcHandlers(): void {
       ) {
         const execRes = await backendAuth.fetchWithAuth(
           `/api/v1/inference/approvals/${encodeURIComponent(approvalId)}/execute`,
-          { method: 'POST', headers: { 'Content-Type': 'application/json' } }
+          { method: 'POST', headers: { 'Content-Type': 'application/json' } },
+          { timeoutMs: 120_000 }
         );
         const execData = (await execRes.json().catch(() => null)) as Record<string, unknown> | null;
         if (!execRes.ok || execData?.status !== 'COMPLETED') {
@@ -1018,17 +1019,34 @@ function registerIpcHandlers(): void {
           execData.output && typeof execData.output === 'object'
             ? (execData.output as Record<string, unknown>)
             : {};
+        if (
+          out.workflow_state === 'AWAITING_APPROVAL' &&
+          typeof out.pending_approval_id === 'string' &&
+          out.pending_approval_id &&
+          typeof out.pending_tool_name === 'string' &&
+          BACKEND_RESUMABLE_TOOLS.has(out.pending_tool_name)
+        ) {
+          pendingChatApprovals.set(out.pending_approval_id, {
+            toolName: out.pending_tool_name,
+            action: 'action',
+            parameters: {},
+            userId: pending.userId,
+            createdAtMs: Date.now(),
+          });
+        }
         console.info('[nova:inference:approval] backend file execution completed', {
           toolName: pending.toolName,
           verified: Boolean(execData.verified),
         });
+        const wfSummary = typeof out.summary === 'string' && out.summary.trim() ? out.summary.trim() : '';
         return {
           ok: true,
           decision: 'approve',
           nativeResult: {
             status: 'COMPLETED',
-            message:
-              typeof execData.verification_details === 'string' && execData.verification_details
+            message: wfSummary
+              ? wfSummary
+              : typeof execData.verification_details === 'string' && execData.verification_details
                 ? `Verified ${pending.toolName}: ${execData.verification_details}`
                 : `Verified ${pending.toolName} completed.`,
             resultData: out,
