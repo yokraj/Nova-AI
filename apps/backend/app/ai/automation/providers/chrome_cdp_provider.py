@@ -4,6 +4,7 @@ Executes real browser control against local Chrome/Chromium binaries via CDP Web
 Does NOT rely on third-party cloud services or un-installed dependencies.
 """
 
+import re
 import secrets
 from typing import Any, Dict, List, Optional, Set
 import os
@@ -20,11 +21,61 @@ import websockets
 logger = structlog.get_logger("chrome_cdp_provider")
 
 
+ELECTRON_CDP_PORT = 9222
+DEFAULT_BROWSER_CDP_PORT = 9223
+
+
+def resolve_browser_cdp_port(port: Optional[int] = None) -> int:
+    """Resolves isolated browser CDP port (default 9223), never allowing Electron's port 9222."""
+    if port is None:
+        raw = os.getenv("NOVA_BROWSER_CDP_PORT", str(DEFAULT_BROWSER_CDP_PORT)).strip()
+        try:
+            resolved = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid NOVA_BROWSER_CDP_PORT value: '{raw}'") from exc
+    else:
+        resolved = int(port)
+
+    if resolved < 1 or resolved > 65535:
+        raise ValueError(f"Browser CDP port out of valid range (1-65535): {resolved}")
+    if resolved == ELECTRON_CDP_PORT:
+        raise PermissionError(
+            f"Security Violation: Browser CDP port {ELECTRON_CDP_PORT} is reserved for Nova Electron and cannot be used for browser automation."
+        )
+    return resolved
+
+
+def is_nova_electron_target(target: Optional[Dict[str, Any]]) -> bool:
+    """Returns True if target belongs to Nova Electron or cannot be safely verified (fail-closed)."""
+    if not isinstance(target, dict) or not target:
+        return True
+    browser_id = str(target.get("Browser") or "").strip().lower()
+    if "electron" in browser_id:
+        return True
+    title = str(target.get("title") or "").strip().lower()
+    if "nova ai operating system" in title:
+        return True
+    raw_url = str(target.get("url") or "").strip().lower().replace("\\", "/")
+    if raw_url.startswith("file:") and (
+        "apps/frontend/dist/index.html" in raw_url or "nova-ai/apps/frontend" in raw_url
+    ):
+        return True
+    # Fail closed if a page target lacks both url and title identity
+    if target.get("type") == "page" and not raw_url and not title:
+        return True
+    return False
+
+
 class ChromeCDPBrowserProvider:
     """Native Chrome browser automation provider using Chrome DevTools Protocol (CDP)."""
 
-    def __init__(self, port: int = 9222, headless: bool = True, allow_loopback: bool = False) -> None:
-        self.port = port
+    def __init__(
+        self,
+        port: Optional[int] = None,
+        headless: bool = True,
+        allow_loopback: bool = False,
+    ) -> None:
+        self.port = resolve_browser_cdp_port(port)
         self.headless = headless
         self.allow_loopback = allow_loopback
         self._process: Optional[subprocess.Popen] = None
@@ -98,16 +149,22 @@ class ChromeCDPBrowserProvider:
         chrome_exe = self.find_chrome_executable()
         cdp_http_url = f"http://127.0.0.1:{self.port}/json/version"
 
-        # Check if Chrome CDP is already listening
+        # Check if Chrome CDP is already listening (reject Electron / unverified targets)
         try:
             async with httpx.AsyncClient(timeout=1.0) as client:
                 res = await client.get(cdp_http_url)
                 if res.status_code == 200:
                     data = res.json()
+                    if is_nova_electron_target(data):
+                        raise PermissionError(
+                            "Security Violation: Refusing to attach browser automation to Nova Electron or unverified CDP target."
+                        )
                     self._ws_url = data.get("webSocketDebuggerUrl")
                     self._is_connected = True
-                    logger.info("Connected to existing Chrome CDP instance", ws_url=self._ws_url)
+                    logger.info("Connected to existing Chrome CDP instance", port=self.port, ws_url=self._ws_url)
                     return
+        except PermissionError:
+            raise
         except Exception:
             pass
 
@@ -178,13 +235,18 @@ class ChromeCDPBrowserProvider:
             res = await client.get(f"http://127.0.0.1:{self.port}/json/list")
             tabs = res.json()
             page_tabs = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-            if page_tabs:
+            safe_tabs = [t for t in page_tabs if not is_nova_electron_target(t)]
+            if page_tabs and not safe_tabs:
+                raise PermissionError(
+                    "Security Violation: All CDP page targets belong to Nova Electron or failed identity verification."
+                )
+            if safe_tabs:
                 if self._active_tab_id:
-                    matched = next((t for t in page_tabs if t.get("id") == self._active_tab_id), None)
+                    matched = next((t for t in safe_tabs if t.get("id") == self._active_tab_id), None)
                     if matched:
                         return matched["webSocketDebuggerUrl"]
-                self._active_tab_id = page_tabs[0].get("id")
-                return page_tabs[0]["webSocketDebuggerUrl"]
+                self._active_tab_id = safe_tabs[0].get("id")
+                return safe_tabs[0]["webSocketDebuggerUrl"]
 
             # Create a new tab if none exist
             new_res = await client.put(f"http://127.0.0.1:{self.port}/json/new?about:blank")
@@ -234,7 +296,7 @@ class ChromeCDPBrowserProvider:
         return val_res.get("value")
 
     async def get_page_info(self) -> Dict[str, Any]:
-        """Extracts URL, title, viewport, visible text, forms, iframes, tabs, and rich accessibility/DOM elements."""
+        """Extracts URL, title, viewport, visible text, forms, iframes, tabs, and compact [e1..e80] interactive elements."""
         ws_url = await self._get_page_ws_url()
         js_code = """
         (() => {
@@ -247,61 +309,77 @@ class ChromeCDPBrowserProvider:
                 height: window.innerHeight,
                 devicePixelRatio: window.devicePixelRatio || 1
             };
-            
+
+            // Clear stale element tags and issue a fresh snapshot ID
+            document.querySelectorAll("[data-nova-eid]").forEach(n => n.removeAttribute("data-nova-eid"));
+            const snapshotId = "snap_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+            window.__novaSnapshotId = snapshotId;
+
             const interactive = [];
-            const elements = document.querySelectorAll("a, button, input, select, textarea, [role='button'], [role='link'], [role='checkbox'], [role='menuitem'], [onclick]");
-            elements.forEach((el, idx) => {
-                if (idx < 100) {
-                    const rect = el.getBoundingClientRect();
-                    const isVisible = !!(rect.width || rect.height || el.getClientRects().length);
-                    const tag = el.tagName.toLowerCase();
-                    const id = el.id || "";
-                    const name = el.getAttribute("name") || "";
-                    const type = el.getAttribute("type") || "";
-                    const role = el.getAttribute("role") || el.tagName.toLowerCase();
-                    const ariaLabel = el.getAttribute("aria-label") || "";
-                    const placeholder = el.getAttribute("placeholder") || "";
-                    const value = el.value || "";
-                    const text = (el.innerText || value || placeholder || ariaLabel || "").trim().slice(0, 80);
-                    const href = el.getAttribute("href") || "";
-                    const disabled = el.disabled || false;
-                    const checked = el.checked || false;
-                    
-                    let selector = "";
-                    if (id) {
-                        selector = `#${id}`;
-                    } else if (name) {
-                        selector = `[name='${name}']`;
-                    } else if (placeholder) {
-                        selector = `[placeholder='${placeholder}']`;
-                    } else {
-                        selector = tag;
-                    }
-                    
-                    interactive.push({
-                        idx,
-                        tag,
-                        id,
-                        name,
-                        type,
-                        role,
-                        ariaLabel,
-                        placeholder,
-                        text,
-                        value,
-                        href,
-                        disabled,
-                        checked,
-                        visible: isVisible,
-                        bbox: {
-                            x: Math.round(rect.left),
-                            y: Math.round(rect.top),
-                            width: Math.round(rect.width),
-                            height: Math.round(rect.height)
-                        },
-                        selector
-                    });
-                }
+            const compactLines = [];
+            const rawEls = Array.from(document.querySelectorAll("a, button, input, select, textarea, [role='button'], [role='link'], [role='checkbox'], [role='radio'], [role='menuitem'], [role='tab'], [onclick]"));
+            const visibleEls = rawEls.filter(el => {
+                const rect = el.getBoundingClientRect();
+                const style = window.getComputedStyle(el);
+                return !!(rect.width || rect.height || el.getClientRects().length) &&
+                       style.visibility !== "hidden" && style.display !== "none";
+            }).slice(0, 80);
+
+            visibleEls.forEach((el, idx) => {
+                const eid = `e${idx + 1}`;
+                el.setAttribute("data-nova-eid", eid);
+                const rect = el.getBoundingClientRect();
+                const tag = el.tagName.toLowerCase();
+                const id = el.id || "";
+                const name = el.getAttribute("name") || "";
+                const type = el.getAttribute("type") || "";
+                const role = el.getAttribute("role") || tag;
+                const ariaLabel = el.getAttribute("aria-label") || "";
+                const placeholder = el.getAttribute("placeholder") || "";
+                const value = typeof el.value === "string" ? el.value.slice(0, 80) : "";
+                const text = (el.innerText || value || placeholder || ariaLabel || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+                const href = (el.getAttribute("href") || "").slice(0, 140);
+                const disabled = !!el.disabled;
+                const checked = !!el.checked;
+
+                const selector = `[data-nova-eid='${eid}']`;
+                const attrs = [];
+                if (type) attrs.push(`type=${type}`);
+                if (name) attrs.push(`name=${name}`);
+                if (id) attrs.push(`id=${id}`);
+                if (placeholder) attrs.push(`placeholder="${placeholder.slice(0, 40)}"`);
+                if (href) attrs.push(`href="${href.slice(0, 60)}"`);
+                if (disabled) attrs.push("disabled");
+                if (type === "checkbox" || type === "radio") attrs.push(`checked=${checked}`);
+
+                const summary = `[${eid}] <${tag} role=${role}>${text ? ` "${text}"` : ""}${attrs.length ? " " + attrs.join(" ") : ""}`;
+                compactLines.push(summary);
+
+                interactive.push({
+                    idx,
+                    eid,
+                    tag,
+                    id,
+                    name,
+                    type,
+                    role,
+                    ariaLabel,
+                    placeholder,
+                    text,
+                    value,
+                    href,
+                    disabled,
+                    checked,
+                    visible: true,
+                    bbox: {
+                        x: Math.round(rect.left),
+                        y: Math.round(rect.top),
+                        width: Math.round(rect.width),
+                        height: Math.round(rect.height)
+                    },
+                    selector,
+                    snapshotId,
+                });
             });
 
             // Forms summary
@@ -321,7 +399,9 @@ class ChromeCDPBrowserProvider:
                 bodyText,
                 readyState,
                 viewport,
+                snapshotId,
                 interactive,
+                elements_compact: compactLines.join("\\n"),
                 forms,
                 iframes
             };
@@ -330,6 +410,8 @@ class ChromeCDPBrowserProvider:
         info = await self._evaluate_js(js_code)
         tabs_summary = await self.list_tabs()
         if isinstance(info, dict):
+            self._last_snapshot_id = info.get("snapshotId")
+            self._last_snapshot_url = info.get("url")
             info["tabs"] = tabs_summary
             return info
         return {
@@ -338,7 +420,9 @@ class ChromeCDPBrowserProvider:
             "bodyText": "",
             "readyState": "complete",
             "viewport": {"width": 1280, "height": 720, "devicePixelRatio": 1},
+            "snapshotId": None,
             "interactive": [],
+            "elements_compact": "",
             "forms": [],
             "iframes": [],
             "tabs": tabs_summary,
@@ -520,8 +604,36 @@ class ChromeCDPBrowserProvider:
             await asyncio.sleep(0.1)
         return False
 
-    async def click_element(self, selector: str) -> bool:
-        """Clicks element matching CSS selector, ID, placeholder, or text content."""
+    @staticmethod
+    def _parse_eid(selector: str) -> Optional[str]:
+        m = re.fullmatch(r"\[?\s*(e\d+)\s*\]?", str(selector or "").strip(), flags=re.IGNORECASE)
+        return m.group(1).lower() if m else None
+
+    async def click_element(self, selector: str, snapshot_id: Optional[str] = None) -> bool:
+        """Clicks element matching snapshot eid (e1..e80), CSS selector, ID, or visible text — failing closed on stale eid."""
+        eid = self._parse_eid(selector)
+        if eid:
+            snap_js = json.dumps(snapshot_id)
+            eid_js = json.dumps(eid)
+            js_code = f"""
+            (() => {{
+                const expectedSnap = {snap_js};
+                if (expectedSnap && window.__novaSnapshotId !== expectedSnap) {{
+                    return {{ ok: false, reason: "stale_snapshot" }};
+                }}
+                const el = document.querySelector(`[data-nova-eid='${{{eid_js}}}']`);
+                if (!el || el.disabled) {{
+                    return {{ ok: false, reason: "element_not_found_or_disabled" }};
+                }}
+                el.scrollIntoView({{ behavior: "instant", block: "center" }});
+                el.click();
+                return {{ ok: true }};
+            }})()
+            """
+            res = await self._evaluate_js(js_code)
+            await self.wait_for_idle(2000)
+            return bool(isinstance(res, dict) and res.get("ok"))
+
         grounding = await self.ground_element(selector)
         target_selector = grounding.get("selector", selector)
         selector_js = json.dumps(str(target_selector))
@@ -671,36 +783,111 @@ class ChromeCDPBrowserProvider:
         """
         return bool(await self._evaluate_js(js_code))
 
-    async def fill_input(self, selector: str, value: str) -> bool:
-        """Fills input target element with specified text string."""
+    async def fill_input(self, selector: str, value: Any, snapshot_id: Optional[str] = None) -> bool:
+        """Strictly fills a single input, textarea, select, checkbox, or radio element (supports snapshot e1..e80) and verifies the result."""
+        eid = self._parse_eid(selector)
+        if eid:
+            snap_js = json.dumps(snapshot_id)
+            if snapshot_id:
+                snap_ok = await self._evaluate_js(f"window.__novaSnapshotId === {snap_js}")
+                if not snap_ok:
+                    return False
+            exists = await self._evaluate_js(f"!!document.querySelector(\"[data-nova-eid='{eid}']\")")
+            if not exists:
+                return False
+            selector = f"[data-nova-eid='{eid}']"
+
         target_js = json.dumps(str(selector))
-        val_js = json.dumps(str(value))
+        is_bool = isinstance(value, bool)
+        val_js = json.dumps("true" if (is_bool and value) else ("false" if is_bool else str(value)))
         js_code = f"""
         (() => {{
             const target = {target_js};
+            const rawVal = {val_js};
+            const lowerVal = rawVal.trim().toLowerCase();
+            const CONTROL_SELECTOR = "input, textarea, select";
+
+            const isControl = (node) =>
+                node && typeof node.tagName === "string" &&
+                ["INPUT", "TEXTAREA", "SELECT"].includes(node.tagName.toUpperCase());
+
+            const resolveRadio = (nodes) => {{
+                const radios = nodes.filter(n => n.tagName.toUpperCase() === "INPUT" && (n.type || "").toLowerCase() === "radio");
+                if (radios.length !== nodes.length) return null;
+                const byVal = radios.filter(r => r.value === rawVal);
+                return byVal.length === 1 ? byVal[0] : null;
+            }};
+
+            let matches = [];
+            try {{
+                matches = Array.from(document.querySelectorAll(target)).filter(isControl);
+            }} catch (e) {{
+                matches = [];
+            }}
+
+            if (matches.length === 0) {{
+                const all = Array.from(document.querySelectorAll(CONTROL_SELECTOR));
+                matches = all.filter(e => e.id === target || e.name === target);
+            }}
+
+            if (matches.length === 0) {{
+                return false;
+            }}
+
             let el = null;
-            try {{ el = document.querySelector(target); }} catch (e) {{}}
-            if (!el) {{
-                const all = Array.from(document.querySelectorAll("input, textarea"));
-                el = all.find(e => 
-                    e.id === target ||
-                    e.name === target ||
-                    (e.placeholder && e.placeholder.toLowerCase().includes(target.toLowerCase())) ||
-                    e.getAttribute("type") === target
-                ) || all[0];
+            if (matches.length === 1) {{
+                el = matches[0];
+            }} else {{
+                el = resolveRadio(matches);
+                if (!el) return false;
             }}
-            if (el) {{
-                el.focus();
-                el.value = {val_js};
-                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                return true;
+
+            const tag = el.tagName.toUpperCase();
+            const inputType = tag === "INPUT" ? (el.type || "text").toLowerCase() : "";
+
+            el.focus();
+
+            if (tag === "SELECT") {{
+                const opts = Array.from(el.options || []);
+                const opt = opts.find(o => o.value === rawVal) ||
+                            opts.find(o => (o.text || "").trim() === rawVal) ||
+                            opts.find(o => (o.text || "").trim().toLowerCase() === lowerVal);
+                if (!opt) return false;
+                el.value = opt.value;
+                el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+                el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+                return el.value === opt.value;
             }}
-            return false;
+
+            if (inputType === "checkbox") {{
+                let desired = null;
+                if (["true", "1", "yes", "on", "checked"].includes(lowerVal)) desired = true;
+                else if (["false", "0", "no", "off", "unchecked"].includes(lowerVal)) desired = false;
+                else return false;
+                el.checked = desired;
+                el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+                el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+                return el.checked === desired;
+            }}
+
+            if (inputType === "radio") {{
+                if (rawVal && !["true", "1", "yes", "on", "checked"].includes(lowerVal) && el.value !== rawVal) {{
+                    return false;
+                }}
+                el.checked = true;
+                el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+                el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+                return el.checked === true;
+            }}
+
+            el.value = rawVal;
+            el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            return el.value === rawVal;
         }})()
         """
         success = await self._evaluate_js(js_code)
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.15)
         return bool(success)
 
     async def submit_form(self, selector: Optional[str] = None) -> bool:

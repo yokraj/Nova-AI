@@ -969,11 +969,24 @@ function registerIpcHandlers(): void {
         return { ok: true, decision: 'reject' };
       }
 
-      // Execute approved backend filesystem mutation (create_file / file_operation) strictly on FastAPI
-      // Never executes filesystem tools in Electron and never forwards renderer-supplied arguments.
+      // Execute approved backend mutations (filesystem + browser) strictly on FastAPI
+      // Never executes filesystem/browser tools in Electron and never forwards renderer-supplied arguments.
+      const BACKEND_RESUMABLE_TOOLS = new Set([
+        'create_file',
+        'file_operation',
+        'browser_navigate',
+        'browser_tabs',
+        'browser_click',
+        'browser_scroll',
+        'browser_type',
+        'browser_press_key',
+        'browser_fill_form',
+        'browser_submit_form',
+        'browser_download',
+      ]);
       if (
         pending &&
-        (pending.toolName === 'create_file' || pending.toolName === 'file_operation') &&
+        BACKEND_RESUMABLE_TOOLS.has(pending.toolName) &&
         Date.now() - pending.createdAtMs <= 300_000
       ) {
         const execRes = await backendAuth.fetchWithAuth(

@@ -6,43 +6,28 @@ from app.ai.desktop_automation.models import BrowserTab, PlaywrightBrowserOption
 
 
 class PlaywrightBrowserEngine:
-    """Production Playwright automation engine supporting persistent profiles, multi-tab, network monitoring, and headed/headless modes."""
+    """Quarantined placeholder — Playwright is not installed; fails closed instead of faking execution."""
 
     def __init__(self, options: Optional[PlaywrightBrowserOptions] = None) -> None:
         self.options = options or PlaywrightBrowserOptions()
-        self._active_context = True
+        self._active_context = False
 
     async def launch_browser_session(self, browser_type: str = "chromium", headless: bool = False) -> Dict[str, Any]:
-        """Launches Playwright browser instance with persistent context."""
-        self.options.browser_type = browser_type
-        self.options.headless = headless
-        return {
-            "browser_type": browser_type,
-            "headless": headless,
-            "profile_dir": self.options.user_data_dir,
-            "status": "RUNNING",
-        }
+        raise NotImplementedError(
+            "MOCK_EXECUTOR_DISABLED: PlaywrightBrowserEngine is not implemented; use ChromeCDPBrowserProvider."
+        )
 
     async def navigate_page(self, url: str) -> BrowserTab:
-        """Navigates active Playwright browser tab to URL."""
-        return BrowserTab(
-            title=f"Playwright - {url}",
-            url=url,
-            is_active=True,
-            index=0,
+        raise NotImplementedError(
+            "MOCK_EXECUTOR_DISABLED: PlaywrightBrowserEngine is not implemented; use ChromeCDPBrowserProvider."
         )
 
     async def handle_popup_dialogs(self) -> Dict[str, Any]:
-        """Auto-handles browser alert dialogs, confirm popups, and permission prompts."""
-        return {
-            "dialogs_handled": 1,
-            "action_taken": "AUTO_ACCEPTED",
-        }
+        raise NotImplementedError(
+            "MOCK_EXECUTOR_DISABLED: PlaywrightBrowserEngine is not implemented; use ChromeCDPBrowserProvider."
+        )
 
     async def inspect_network_traffic(self) -> Dict[str, Any]:
-        """Captures network requests, response status codes, and payload sizes."""
-        return {
-            "requests_count": 12,
-            "failed_requests": 0,
-            "status": "MONITORED",
-        }
+        raise NotImplementedError(
+            "MOCK_EXECUTOR_DISABLED: PlaywrightBrowserEngine is not implemented; use ChromeCDPBrowserProvider."
+        )

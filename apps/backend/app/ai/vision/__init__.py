@@ -88,6 +88,7 @@ class MockImageStatModule:
                 self.stddev = [15.0]
 
 class MockPILModule:
+    __version__ = "0.0.0"
     Image = MockImageModule
     ImageFilter = MockImageFilterModule
     ImageOps = MockImageOpsModule

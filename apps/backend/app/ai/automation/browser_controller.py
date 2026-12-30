@@ -80,6 +80,21 @@ def sanitize_untrusted_web_payload(
     if "extracted_facts" in out and isinstance(out["extracted_facts"], list):
         out["extracted_facts"] = [_wrap_untrusted_data(_clean_text(str(f))) for f in out["extracted_facts"]]
 
+    if "elements_compact" in out and isinstance(out["elements_compact"], str):
+        out["elements_compact"] = _wrap_untrusted_data(_clean_text(out["elements_compact"]))
+
+    if "interactive" in out and isinstance(out["interactive"], list):
+        cleaned_items = []
+        for item in out["interactive"]:
+            if isinstance(item, dict):
+                c_item = dict(item)
+                if isinstance(c_item.get("text"), str):
+                    c_item["text"] = _clean_text(c_item["text"])
+                cleaned_items.append(c_item)
+            else:
+                cleaned_items.append(item)
+        out["interactive"] = cleaned_items
+
     out["untrusted_web_content"] = True
     out["trust_level"] = "UNTRUSTED_DATA"
     out["prompt_injection_detected"] = bool(out.get("prompt_injection_detected")) or detected
@@ -247,8 +262,9 @@ class BrowserController(IBrowserController):
         selector: str,
         approval_token: Optional[str] = None,
         user_id: Optional[str] = None,
+        snapshot_id: Optional[str] = None,
     ) -> bool:
-        """Click element matching selector or text after ServerApprovalManager verification."""
+        """Click element matching selector, snapshot eid, or text after ServerApprovalManager verification."""
         self._authorize_browser_action(
             "browser_action",
             {"action": "click_element", "selector": selector},
@@ -260,6 +276,8 @@ class BrowserController(IBrowserController):
 
         if hasattr(self.provider, "click_element"):
             with self._with_provider_session_grant():
+                if snapshot_id is not None:
+                    return await self.provider.click_element(selector, snapshot_id=snapshot_id)
                 return await self.provider.click_element(selector)
         return True
 
@@ -289,8 +307,9 @@ class BrowserController(IBrowserController):
         value: str,
         approval_token: Optional[str] = None,
         user_id: Optional[str] = None,
+        snapshot_id: Optional[str] = None,
     ) -> bool:
-        """Fill input element matching selector with value after ServerApprovalManager verification."""
+        """Fill input element matching selector or snapshot eid with value after ServerApprovalManager verification."""
         self._authorize_browser_action(
             "browser_action",
             {"action": "fill_input", "selector": selector, "value": value},
@@ -302,6 +321,8 @@ class BrowserController(IBrowserController):
 
         if hasattr(self.provider, "fill_input"):
             with self._with_provider_session_grant():
+                if snapshot_id is not None:
+                    return await self.provider.fill_input(selector, value, snapshot_id=snapshot_id)
                 return await self.provider.fill_input(selector, value)
         return True
 

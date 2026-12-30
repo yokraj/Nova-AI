@@ -136,7 +136,9 @@ class WorkspaceSecurityGuard:
             List of unique detected file candidate strings in order of occurrence.
         """
         candidates: List[str] = []
-        p = prompt.strip()
+        # Strip http/https URLs before scanning for local filesystem paths so e.g. 'https://example.com/'
+        # is never misclassified as Windows drive path 's://example.com/'. (Keep file:// visible to security!)
+        p = re.sub(r"https?://[^\s,;'\"]+", " ", prompt.strip(), flags=re.IGNORECASE)
 
         # 1. Quoted paths
         quoted_pattern = r"[\"']([^\"']+\.[a-zA-Z0-9]{1,10})[\"']"
@@ -146,7 +148,7 @@ class WorkspaceSecurityGuard:
                 candidates.append(cand)
 
         # 2. Paths with Windows drive letter (e.g. C:/Windows/win.ini, C:\temp\file.txt)
-        drive_pattern = r"[a-zA-Z]:[\\\/][\w\.\-\\\/]+"
+        drive_pattern = r"(?<![a-zA-Z0-9])[a-zA-Z]:[\\\/][\w\.\-\\\/]+"
         for m in re.finditer(drive_pattern, p):
             cand = m.group(0).strip(".,;:?!'\"")
             if cand and cand not in candidates:

@@ -112,6 +112,54 @@ class DynamicExecutionResult:
         }
 
 
+def _truncate_preserving_untrusted_boundary(text: str, max_chars: int) -> tuple[str, bool]:
+    if len(text) <= max_chars:
+        return text, False
+    end_marker = "<<<END_UNTRUSTED_WEB_DATA>>>"
+    has_end = text.rstrip().endswith(end_marker)
+    trimmed = text[:max_chars].rstrip()
+    suffix = f"\n...[truncated]\n{end_marker}" if has_end else "\n...[truncated]"
+    return trimmed + suffix, True
+
+
+def compact_browser_observation_for_llm(
+    output: Any,
+    max_body_chars: int = 800,
+    max_elements_chars: int = 1200,
+) -> Any:
+    """Produces a compact, untrusted-safe view of browser_observe output for LLM consumption.
+
+    Keeps title, url, snapshotId, bounded bodyText, compact [e1..eN] element list,
+    and security flags while dropping redundant bounding-box/interactive/tab metadata.
+    Full observation remains intact on ToolInvocationRecord.output.
+    """
+    if not isinstance(output, dict):
+        return output
+    compact: Dict[str, Any] = {}
+    for key in ("title", "url", "snapshotId", "untrusted_web_content", "trust_level", "prompt_injection_detected"):
+        if key in output:
+            compact[key] = output[key]
+    body = output.get("bodyText")
+    if isinstance(body, str):
+        body_val, truncated = _truncate_preserving_untrusted_boundary(body, max_body_chars)
+        compact["bodyText"] = body_val
+        if truncated:
+            compact["bodyText_truncated"] = True
+    elements_compact = output.get("elements_compact")
+    if isinstance(elements_compact, str) and elements_compact:
+        el_val, el_trunc = _truncate_preserving_untrusted_boundary(elements_compact, max_elements_chars)
+        compact["elements_compact"] = el_val
+        if el_trunc:
+            compact["elements_truncated"] = True
+    interactive = output.get("interactive")
+    if isinstance(interactive, list):
+        compact["interactive_count"] = len(interactive)
+    tabs = output.get("tabs")
+    if isinstance(tabs, list):
+        compact["tab_count"] = len(tabs)
+    return compact
+
+
 class DynamicToolEngine:
     """Dynamic LLM tool calling orchestrator for Nova AI local-first inference."""
 
@@ -169,17 +217,22 @@ class DynamicToolEngine:
             selected_names.update({"system_control"})
         if any(k in p for k in file_kws):
             selected_names.update({"read_document", "create_file", "file_operation"})
-        if any(k in p for k in desktop_kws):
+        is_browser_prompt = any(k in p for k in browser_kws)
+        has_explicit_desktop = any(
+            k in p for k in ("notepad", "calculator", "window", "mouse", "hotkey", "screenshot", "launch app", "open app", "close app")
+        )
+        if any(k in p for k in desktop_kws) and (not is_browser_prompt or has_explicit_desktop):
             selected_names.update({
                 "open_application", "verify_application", "close_application",
                 "list_windows", "get_active_window", "focus_window", "close_window",
                 "keyboard_type", "keyboard_press", "keyboard_combination",
                 "mouse_move", "mouse_click", "capture_screenshot",
             })
-        if any(k in p for k in browser_kws):
+        if is_browser_prompt:
             selected_names.update({
                 "browser_navigate", "browser_observe", "browser_extract",
                 "browser_tabs", "browser_fill_form", "browser_submit_form", "browser_download",
+                "browser_click", "browser_scroll", "browser_type", "browser_press_key", "browser_wait",
             })
         if any(k in p for k in code_kws):
             selected_names.update({"analyze_code", "read_document"})
@@ -271,6 +324,7 @@ class DynamicToolEngine:
                         messages=working_messages,
                         system_prompt=effective_system,
                         tools=schemas,
+                        max_tokens=512,
                     ),
                     timeout=remaining,
                 )
@@ -622,10 +676,16 @@ class DynamicToolEngine:
                 )
                 invocations.append(inv_record)
 
-                # Format tool output envelope with untrusted boundary and secret redaction
+                # Format tool output envelope with untrusted boundary and secret redaction.
+                # For browser_observe success, feed a compact LLM view while preserving full output on inv_record.
+                llm_tool_output = (
+                    compact_browser_observation_for_llm(exec_result.output)
+                    if (tool_name == "browser_observe" and exec_result.success)
+                    else exec_result.output
+                )
                 tool_envelope = wrap_untrusted_tool_envelope(
                     tool_name=tool_name,
-                    output=exec_result.output,
+                    output=llm_tool_output,
                     verified=exec_result.verified,
                     verification_details=exec_result.verification_details,
                     error=exec_result.error,

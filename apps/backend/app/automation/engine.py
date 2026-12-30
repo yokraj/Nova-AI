@@ -40,14 +40,10 @@ class WorkflowExecutionEngine:
     async def _default_step_runner(
         self, step: WorkflowStep, context: WorkflowContext
     ) -> Dict[str, Any]:
-        """Default fallback mock executor mapping step variables inputs to outputs."""
-        await asyncio.sleep(0.01)  # Simulate fast asynchronous execution delay
-        inputs = {}
-        for input_key, context_key in step.input_mapping.items():
-            inputs[input_key] = context.variables.get(context_key)
-
-        # Generate a standard mock output string incorporating inputs mapping
-        return {"output": f"Result of {step.id} processed inputs {inputs}"}
+        """Fails closed when no real step_runner is wired (never returns fabricated mock output)."""
+        raise NotImplementedError(
+            f"MOCK_EXECUTOR_DISABLED: WorkflowExecutionEngine has no real step_runner configured for step '{step.id}'."
+        )
 
     async def execute(
         self, workflow: Workflow, context: WorkflowContext

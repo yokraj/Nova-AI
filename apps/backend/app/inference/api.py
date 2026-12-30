@@ -184,7 +184,29 @@ async def approve_tool_execution(
     )
 
 
-_BACKEND_RESUMABLE_APPROVAL_TOOLS = frozenset({"create_file", "file_operation"})
+_BACKEND_RESUMABLE_APPROVAL_TOOLS = frozenset({
+    "create_file",
+    "file_operation",
+    "browser_navigate",
+    "browser_tabs",
+    "browser_click",
+    "browser_scroll",
+    "browser_type",
+    "browser_press_key",
+    "browser_fill_form",
+    "browser_submit_form",
+    "browser_download",
+})
+
+_shared_approval_registry = None
+
+
+def _get_shared_approval_registry():
+    global _shared_approval_registry
+    if _shared_approval_registry is None:
+        from app.intelligence.unified_tool_registry import UnifiedToolRegistry
+        _shared_approval_registry = UnifiedToolRegistry()
+    return _shared_approval_registry
 
 
 @router.post("/approvals/{approval_id}/execute")
@@ -237,9 +259,7 @@ async def execute_approved_tool(
             detail=f"Approval record is in status '{record.status.value}', not APPROVED.",
         )
 
-    from app.intelligence.unified_tool_registry import UnifiedToolRegistry
-
-    registry = UnifiedToolRegistry()
+    registry = _get_shared_approval_registry()
     # Atomic single-use validation + SHA-256 args hash verification + execution + verification
     result = await registry.execute_tool(
         name=record.tool_name,

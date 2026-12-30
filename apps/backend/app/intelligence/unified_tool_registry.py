@@ -974,6 +974,100 @@ class UnifiedToolRegistry:
             )
         )
 
+        # 27. Browser Click (V2.0-A)
+        self.register(
+            ToolDefinition(
+                name="browser_click",
+                description="Clicks a visible element on the active Chrome page using a snapshot element ID (e.g. e1) or CSS selector. Requires approval.",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "Snapshot element ID (e.g. e1, [e2]) or CSS selector"},
+                        "snapshot_id": {"type": "string", "description": "Optional snapshotId from the latest browser_observe to prevent stale clicks"},
+                    },
+                    "required": ["target"],
+                },
+                permission_level=ToolPermissionLevel.SENSITIVE,
+                handler=self._handle_browser_click,
+            )
+        )
+
+        # 28. Browser Scroll (V2.0-A)
+        self.register(
+            ToolDefinition(
+                name="browser_scroll",
+                description="Scrolls the active Chrome page viewport by direction/amount or explicit deltas. Requires approval.",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction"},
+                        "amount": {"type": "integer", "description": "Pixels to scroll (default 500, max 5000)"},
+                        "delta_x": {"type": "integer", "description": "Explicit horizontal scroll delta"},
+                        "delta_y": {"type": "integer", "description": "Explicit vertical scroll delta"},
+                    },
+                },
+                permission_level=ToolPermissionLevel.SENSITIVE,
+                handler=self._handle_browser_scroll,
+            )
+        )
+
+        # 29. Browser Type (V2.0-A)
+        self.register(
+            ToolDefinition(
+                name="browser_type",
+                description="Types text into a visible input, textarea, select, checkbox, or radio element by snapshot ID (e.g. e1) or strict selector. Requires approval.",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "Snapshot element ID (e.g. e1) or CSS selector/id/name"},
+                        "text": {"type": "string", "description": "Text or value to enter"},
+                        "snapshot_id": {"type": "string", "description": "Optional snapshotId from the latest browser_observe to prevent stale targeting"},
+                    },
+                    "required": ["target", "text"],
+                },
+                permission_level=ToolPermissionLevel.SENSITIVE,
+                handler=self._handle_browser_type,
+            )
+        )
+
+        # 30. Browser Press Key (V2.0-A)
+        self.register(
+            ToolDefinition(
+                name="browser_press_key",
+                description="Presses a single keyboard key (e.g. Enter, Tab, Escape, ArrowDown) in the active Chrome page. Requires approval.",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "key": {"type": "string", "description": "Key name such as Enter, Tab, Escape, ArrowDown, Backspace"},
+                    },
+                    "required": ["key"],
+                },
+                permission_level=ToolPermissionLevel.SENSITIVE,
+                handler=self._handle_browser_press_key,
+            )
+        )
+
+        # 31. Browser Wait (V2.0-A, read-only)
+        self.register(
+            ToolDefinition(
+                name="browser_wait",
+                description="Waits for the active Chrome page DOM to settle (read-only, capped at 15000ms).",
+                category="browser",
+                parameters_schema={
+                    "type": "object",
+                    "properties": {
+                        "timeout_ms": {"type": "integer", "description": "Maximum wait in milliseconds (default 3000, max 15000)"},
+                    },
+                },
+                permission_level=ToolPermissionLevel.USER,
+                handler=self._handle_browser_wait,
+            )
+        )
+
     def _get_browser_controller(self):
         if self._browser_controller is None:
             from app.ai.automation.browser_controller import BrowserController
@@ -984,7 +1078,9 @@ class UnifiedToolRegistry:
         ctrl = self._get_browser_controller()
         with ctrl.authorized_sequence():
             ok = await ctrl.navigate_url(url)
-        return {"navigated": ok, "url": ctrl.navigation.current_url}
+        if not ok:
+            raise RuntimeError(f"Browser navigation failed for URL '{url}'.")
+        return {"navigated": True, "url": ctrl.navigation.current_url}
 
     async def _handle_browser_observe(self) -> Dict[str, Any]:
         ctrl = self._get_browser_controller()
@@ -1028,19 +1124,96 @@ class UnifiedToolRegistry:
         ctrl = self._get_browser_controller()
         with ctrl.authorized_sequence():
             ok = await ctrl.fill_form(form_selector, fields, submit=False)
-        return {"filled": ok, "field_count": len(fields), "submitted": False}
+        if not ok:
+            raise RuntimeError(
+                f"Browser form fill failed for selector '{form_selector}': one or more fields could not be matched or verified."
+            )
+        return {"filled": True, "field_count": len(fields), "submitted": False}
 
     async def _handle_browser_submit_form(self, form_selector: Optional[str] = None) -> Dict[str, Any]:
         ctrl = self._get_browser_controller()
         with ctrl.authorized_sequence():
             ok = await ctrl.submit_form(form_selector)
-        return {"submitted": ok}
+        if not ok:
+            raise RuntimeError(
+                f"Browser form submission failed for selector '{form_selector or 'form'}'."
+            )
+        return {"submitted": True}
 
     async def _handle_browser_download(self, url: str, filename: str) -> Dict[str, Any]:
         ctrl = self._get_browser_controller()
         with ctrl.authorized_sequence():
             saved_path = await ctrl.download_file(url, filename)
         return {"downloaded": True, "path": saved_path}
+
+    async def _handle_browser_click(self, target: str, snapshot_id: Optional[str] = None) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        with ctrl.authorized_sequence():
+            ok = await ctrl.click_element(target, snapshot_id=snapshot_id)
+        if not ok:
+            raise RuntimeError(f"Browser click failed for target '{target}' (element missing, disabled, or stale snapshot).")
+        return {"clicked": True, "target": target}
+
+    async def _handle_browser_scroll(
+        self,
+        direction: Optional[str] = None,
+        amount: int = 500,
+        delta_x: Optional[int] = None,
+        delta_y: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        bounded = max(-5000, min(5000, int(amount)))
+        dx = int(delta_x) if delta_x is not None else 0
+        dy = int(delta_y) if delta_y is not None else 0
+        if delta_x is None and delta_y is None:
+            d = (direction or "down").lower()
+            if d == "down":
+                dy = abs(bounded)
+            elif d == "up":
+                dy = -abs(bounded)
+            elif d == "right":
+                dx = abs(bounded)
+            elif d == "left":
+                dx = -abs(bounded)
+            else:
+                raise ValueError(f"Unsupported scroll direction '{direction}'.")
+        dx = max(-5000, min(5000, dx))
+        dy = max(-5000, min(5000, dy))
+        with ctrl.authorized_sequence():
+            ok = await ctrl.scroll_page(delta_x=dx, delta_y=dy)
+        if not ok:
+            raise RuntimeError(f"Browser scroll failed (delta_x={dx}, delta_y={dy}).")
+        return {"scrolled": True, "delta_x": dx, "delta_y": dy}
+
+    async def _handle_browser_type(
+        self,
+        target: str,
+        text: str,
+        snapshot_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        with ctrl.authorized_sequence():
+            ok = await ctrl.fill_input(target, text, snapshot_id=snapshot_id)
+        if not ok:
+            raise RuntimeError(f"Browser type failed for target '{target}' (missing, ambiguous, stale snapshot, or unverified value).")
+        return {"typed": True, "target": target, "length": len(str(text))}
+
+    async def _handle_browser_press_key(self, key: str) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            raise ValueError("Parameter 'key' must be a non-empty string.")
+        with ctrl.authorized_sequence():
+            ok = await ctrl.press_key(clean_key)
+        if not ok:
+            raise RuntimeError(f"Browser press_key failed for key '{clean_key}'.")
+        return {"pressed": True, "key": clean_key}
+
+    async def _handle_browser_wait(self, timeout_ms: int = 3000) -> Dict[str, Any]:
+        ctrl = self._get_browser_controller()
+        bounded = max(100, min(15000, int(timeout_ms)))
+        ready = await ctrl.wait_for_idle(bounded)
+        return {"ready": bool(ready), "timeout_ms": bounded}
 
     # -------------------------------------------------------------------------
     # Handler Implementations

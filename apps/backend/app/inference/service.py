@@ -816,6 +816,7 @@ class StreamingService:
             TaskIntent.DESKTOP_OPERATION,
             TaskIntent.FILE_OPERATION,
             TaskIntent.CODE_ANALYSIS,
+            TaskIntent.BROWSER_WORKFLOW,
         ):
             stage_for_intent = (
                 "examining_code"
