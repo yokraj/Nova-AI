@@ -155,6 +155,55 @@ export interface NovaDesktopBridge {
     status?: number;
     error?: string;
   }>;
+  listKnowledgeDocuments?: (options?: {
+    workspace?: string;
+    limit?: number;
+  }) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }>;
+  getKnowledgeDocument?: (docId: string) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }>;
+  ingestKnowledgeDocument?: (payload: {
+    filename: string;
+    title?: string;
+    content_text?: string;
+    content_base64?: string;
+    workspace?: string;
+  }) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }>;
+  deleteKnowledgeDocument?: (docId: string) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }>;
+  searchKnowledgeDocuments?: (payload: {
+    query: string;
+    workspace?: string;
+    limit?: number;
+    min_similarity?: number;
+  }) => Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }>;
   listWindowsApps?: (options?: { forceRefresh?: boolean }) => Promise<{
     ok: boolean;
     installedApps: Array<{

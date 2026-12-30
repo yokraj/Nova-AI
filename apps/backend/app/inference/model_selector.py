@@ -36,12 +36,37 @@ class ModelSelector:
         if user_model_override:
             reg = self.model_registry.get_model(user_model_override)
             provider = user_provider_override or (reg.provider if reg else self.config.default_provider)
-            return {"model": user_model_override, "provider": provider, "reason": "User override"}
+            return {
+                "model": user_model_override,
+                "provider": provider,
+                "reason": "User override",
+                "explicit_override": True,
+            }
 
+        # Zero-Cost Local-First Policy: never select commercial cloud models (e.g. gpt-4o)
         if "Vision" in required_capabilities:
-            return {"model": "gpt-4o", "provider": "openai", "reason": "Vision capability required"}
+            local_vision = next(
+                (
+                    m
+                    for m in self.model_registry.list_models(active_only=True)
+                    if m.provider == "ollama" and m.supports_vision
+                ),
+                None,
+            )
+            if local_vision is not None:
+                return {
+                    "model": local_vision.model_name,
+                    "provider": "ollama",
+                    "reason": "Local Ollama vision model selected",
+                }
+            return {
+                "model": self.config.default_model,
+                "provider": self.config.default_provider,
+                "reason": "No local vision model installed; using default local model",
+                "capability_missing": "Vision",
+            }
 
-        # Default local-first model selection using active local model (e.g. qwen3:8b via Ollama)
+        # Default local-first model selection (qwen3:8b via Ollama; qwen3:4b is explicit-only)
         return {
             "model": self.config.default_model,
             "provider": self.config.default_provider,

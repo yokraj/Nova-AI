@@ -11,6 +11,7 @@ import structlog
 from app.memory.repository import MemoryRepository
 from app.memory.schemas import MemoryEntryResponse
 from app.memory.memory_scoring import MemoryScoringEngine
+from app.memory.memory_intelligence import is_memory_expired
 from app.vector_memory.embedding_models import OllamaNeuralEmbeddingProvider
 from app.vector_memory.sqlite_vector_store import PersistentSQLiteVectorStore
 
@@ -54,6 +55,7 @@ class MemorySearch:
         project: Optional[str] = None,
         limit: int = 20,
         min_similarity: float = 0.25,
+        query_vector: Optional[List[float]] = None,
     ) -> Dict[str, Any]:
         """Performs real persistent vector + keyword hybrid semantic search strictly scoped to user_id."""
         if not concept_query or not concept_query.strip() or not user_id:
@@ -73,7 +75,7 @@ class MemorySearch:
             }
 
         try:
-            query_vec = await provider.generate_vector(concept_query)
+            query_vec = query_vector if query_vector else await provider.generate_vector(concept_query)
             vec_hits = await asyncio.to_thread(
                 store.search,
                 query_vec,
@@ -105,25 +107,42 @@ class MemorySearch:
 
         candidate_ids = sorted(set(sim_by_id.keys()) | kw_ids)
         ranked: List[Tuple[float, str, MemoryEntryResponse]] = []
+        expired_filtered = 0
 
         for mid in candidate_ids:
             entry = await self.repository.get_entry_by_id(mid, user_id=user_id)
             if not entry or entry.is_archived:
                 continue
+            if is_memory_expired(entry.expires_at, bool(entry.is_pinned)):
+                expired_filtered += 1
+                continue
             sem_score = sim_by_id.get(mid, 0.0)
             kw_score = 1.0 if mid in kw_ids else 0.0
-            hybrid_score = round((0.75 * sem_score) + (0.25 * kw_score), 6)
+            conf = max(0.0, min(1.0, float(entry.confidence if entry.confidence is not None else 1.0)))
+            base_score = (0.75 * sem_score) + (0.25 * kw_score)
+            hybrid_score = round(base_score * (0.5 + 0.5 * conf), 6)
             resp = self._to_response(entry, query_text=concept_query)
             resp.calculated_score = hybrid_score
             ranked.append((hybrid_score, mid, resp))
 
         ranked.sort(key=lambda item: (-item[0], item[1]))
+        final_results = [item[2] for item in ranked[:limit]]
+        # Sanitized observability only — never log memory content, titles, or query text
+        logger.info(
+            "memory_retrieval_completed",
+            mode="hybrid_semantic",
+            candidate_count=len(candidate_ids),
+            expired_filtered=expired_filtered,
+            returned_count=len(final_results),
+            fallback_used=False,
+        )
         return {
             "mode": "hybrid_semantic",
             "fallback_used": False,
             "model_name": provider.model_name,
             "dimensions": provider.dimension,
-            "results": [item[2] for item in ranked[:limit]],
+            "expired_filtered": expired_filtered,
+            "results": final_results,
         }
 
     async def search_semantic(

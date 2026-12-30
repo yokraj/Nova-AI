@@ -11,7 +11,8 @@ import structlog
 from app.memory.repository import MemoryRepository
 from app.memory.schemas import MemoryEntryCreate, MemoryEntryUpdate, MemoryEntryResponse
 from app.memory.memory_scoring import MemoryScoringEngine
-from app.memory.exceptions import MemoryNotFoundError
+from app.memory.exceptions import MemoryConflictError, MemoryNotFoundError
+from app.memory.memory_intelligence import classify_memory_update
 from app.vector_memory.embedding_models import OllamaNeuralEmbeddingProvider
 from app.vector_memory.sqlite_vector_store import PersistentSQLiteVectorStore, compute_content_hash
 
@@ -90,13 +91,42 @@ class MemoryManager:
         return self._to_response(entry)
 
     async def update_memory(
-        self, memory_id: str, schema: MemoryEntryUpdate, owner_user_id: Optional[str] = None
+        self,
+        memory_id: str,
+        schema: MemoryEntryUpdate,
+        owner_user_id: Optional[str] = None,
+        explicit_user: bool = False,
     ) -> MemoryEntryResponse:
-        """Updates fields of an existing memory entry (owner-scoped)."""
+        """Updates fields of an existing memory entry (owner-scoped) with pinned/confidence protection."""
+        existing = await self.repository.get_entry_by_id(memory_id, user_id=owner_user_id)
+        if not existing:
+            raise MemoryNotFoundError(f"Memory entry '{memory_id}' not found.")
+
         kwargs = schema.model_dump(exclude_unset=True)
         kwargs.pop("user_id", None)
         if "memory_type" in kwargs and hasattr(kwargs["memory_type"], "value"):
             kwargs["memory_type"] = kwargs["memory_type"].value
+
+        if "content" in kwargs and kwargs["content"] is not None:
+            new_conf = float(kwargs.get("confidence", existing.confidence if existing.confidence is not None else 1.0))
+            old_conf = float(existing.confidence if existing.confidence is not None else 1.0)
+            decision, reason = classify_memory_update(
+                existing_content=existing.content or "",
+                new_content=kwargs["content"],
+                existing_confidence=old_conf,
+                new_confidence=new_conf,
+                is_pinned=bool(existing.is_pinned),
+                explicit_user=explicit_user,
+            )
+            if decision == "skip_duplicate":
+                logger.info("memory_update_skipped_duplicate", memory_id=memory_id, reason=reason)
+                return self._to_response(existing)
+            if decision == "require_confirmation":
+                logger.info("memory_update_blocked_conflict", memory_id=memory_id, reason=reason)
+                raise MemoryConflictError(
+                    f"Memory update blocked ({reason}): cannot silently overwrite protected memory.",
+                    details={"memory_id": memory_id, "reason": reason},
+                )
 
         entry = await self.repository.update_entry(memory_id, user_id=owner_user_id, **kwargs)
         await self._sync_vector(entry)
@@ -128,31 +158,65 @@ class MemoryManager:
             await asyncio.to_thread(self.vector_store.set_archived, memory_id, owner_user_id, False)
         return self._to_response(entry)
 
-    async def merge_memories(self, source_ids: List[str], target_title: str) -> MemoryEntryResponse:
-        """Merges multiple memory entries into a consolidated target memory."""
+    async def merge_memories(
+        self,
+        source_ids: List[str],
+        target_title: str,
+        owner_user_id: Optional[str] = None,
+    ) -> MemoryEntryResponse:
+        """Merges owner-authorized memory entries into a consolidated target memory.
+
+        Fails closed when owner_user_id is missing. Archives merged sources, syncs vector
+        archival & merged vector, and links 'supersedes' provenance.
+        """
+        if not owner_user_id or not str(owner_user_id).strip():
+            raise ValueError("owner_user_id is required for merging memories")
+        effective_user_id = str(owner_user_id).strip()
         contents: List[str] = []
         tags_set: List[str] = []
+        merged_sources: List[str] = []
+        workspace = "Nova"
+        project: Optional[str] = None
 
         for sid in source_ids:
-            e = await self.repository.get_entry_by_id(sid)
+            e = await self.repository.get_entry_by_id(sid, user_id=effective_user_id)
             if e:
+                workspace = e.workspace or workspace
+                project = e.project if project is None else project
                 contents.append(e.content)
+                merged_sources.append(sid)
                 for t in e.tags:
                     if t.tag_name not in tags_set:
                         tags_set.append(t.tag_name)
-                # Archive merged source
-                await self.repository.update_entry(sid, is_archived=True)
+                # Archive merged source (owner-scoped) and sync vector archive flag
+                await self.repository.update_entry(sid, user_id=effective_user_id, is_archived=True)
+                if self.vector_store and e.user_id and e.user_id != "system_user":
+                    await asyncio.to_thread(self.vector_store.set_archived, sid, e.user_id, True)
+
+        if not merged_sources:
+            raise MemoryNotFoundError("No authorized source memories found to merge.")
 
         merged_content = "\n\n--- Merged Memory Content ---\n\n".join(contents)
         new_entry = await self.repository.create_entry(
             title=target_title,
             content=merged_content,
-            summary=f"Merged from {len(source_ids)} source memories.",
+            summary=f"Merged from {len(merged_sources)} source memories.",
             memory_type="long_term",
+            workspace=workspace,
+            project=project,
+            user_id=effective_user_id,
             tags=tags_set,
+            metadata_json={"merged_from": merged_sources},
         )
+        for sid in merged_sources:
+            await self.repository.create_relationship(
+                source_id=new_entry.id,
+                target_id=sid,
+                relationship_type="supersedes",
+            )
+        await self._sync_vector(new_entry)
 
-        logger.info("memories_merged", source_count=len(source_ids), merged_id=new_entry.id)
+        logger.info("memories_merged", source_count=len(merged_sources), merged_id=new_entry.id)
         return self._to_response(new_entry)
 
     async def split_memory(self, memory_id: str, split_points: List[str]) -> List[MemoryEntryResponse]:

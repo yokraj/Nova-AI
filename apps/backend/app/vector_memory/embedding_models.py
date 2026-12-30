@@ -6,6 +6,7 @@ with strict dimension validation, zero cloud dependencies, and transparent error
 
 import hashlib
 import math
+import os
 from typing import Any, Dict, List, Optional
 import httpx
 import structlog
@@ -46,15 +47,24 @@ class OllamaNeuralEmbeddingProvider(BaseEmbeddingProvider):
         dimension: int = 768,
         base_url: str = "http://127.0.0.1:11434",
         timeout_seconds: float = 30.0,
+        keep_alive: Optional[str | int] = None,
     ) -> None:
         super().__init__(model_name=model_name, dimension=dimension, is_neural=True)
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        env_keep_alive = os.getenv("NOVA_EMBED_KEEP_ALIVE", "0").strip()
+        if keep_alive is not None:
+            self.keep_alive: str | int = keep_alive
+        elif env_keep_alive.isdigit():
+            self.keep_alive = int(env_keep_alive)
+        else:
+            self.keep_alive = env_keep_alive or 0
         logger.info(
             "ollama_neural_embedding_provider_initialized",
             model_name=self.model_name,
             dimension=self.dimension,
             base_url=self.base_url,
+            keep_alive=self.keep_alive,
         )
 
     async def generate_vector(self, text: str) -> List[float]:
@@ -67,8 +77,16 @@ class OllamaNeuralEmbeddingProvider(BaseEmbeddingProvider):
         # 1. Attempt Modern Ollama /api/embed Endpoint
         embed_url = f"{self.base_url}/api/embed"
         legacy_url = f"{self.base_url}/api/embeddings"
-        payload_modern = {"model": self.model_name, "input": clean_text}
-        payload_legacy = {"model": self.model_name, "prompt": clean_text}
+        payload_modern = {
+            "model": self.model_name,
+            "input": clean_text,
+            "keep_alive": self.keep_alive,
+        }
+        payload_legacy = {
+            "model": self.model_name,
+            "prompt": clean_text,
+            "keep_alive": self.keep_alive,
+        }
 
         raw_vector: Optional[List[float]] = None
 

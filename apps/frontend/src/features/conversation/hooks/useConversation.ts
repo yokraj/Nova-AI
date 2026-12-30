@@ -29,12 +29,16 @@ export function useConversation() {
           return currentId;
         }
         tempToRealIdRef.current.set(currentId, created.id);
+        convState.conversationsRef.current = convState.conversationsRef.current.map((c) =>
+          c.id === currentId ? { ...c, id: created.id, title: created.title } : c
+        );
         convState.setConversations((prev) =>
           prev.map((c) => (c.id === currentId ? { ...c, id: created.id, title: created.title } : c))
         );
-        convState.setActiveConversationId((activeId) =>
-          activeId === currentId ? created.id : activeId
-        );
+        // Only swap active ID if the user is still viewing this exact draft
+        if (convState.activeConvIdRef.current === currentId) {
+          convState.setActiveConversationId(created.id);
+        }
         convState.setPersistenceState('PERSISTED');
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('nova:conversations-updated'));
@@ -75,8 +79,10 @@ export function useConversation() {
   };
 
   const handleSendMessage = (prompt: string, attachments?: AttachmentFile[]) => {
-    if (!prompt.trim() || !convState.activeConversationId) return;
-    const targetConvId = convState.activeConversationId;
+    const activeId = convState.activeConvIdRef.current ?? convState.activeConversationId;
+    if (!prompt.trim() || !activeId) return;
+    // Resolve any already-mapped temp ID synchronously so rapid follow-ups target the real UUID
+    const targetConvId = tempToRealIdRef.current.get(activeId) ?? activeId;
 
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -124,8 +130,10 @@ export function useConversation() {
     convState.setIsStreaming(true);
     convState.setCurrentThinkingStage('UNDERSTANDING');
 
-    // Extract prior turns for multi-turn conversational context
-    const currentConv = convState.conversations.find((c) => c.id === targetConvId);
+    // Extract prior turns for multi-turn conversational context using the live ref
+    const currentConv = convState.conversationsRef.current.find(
+      (c) => c.id === targetConvId || c.id === activeId
+    );
     const priorTurns = (currentConv?.messages || [])
       .filter((m) => m.content && m.status === 'complete')
       .map((m) => ({ role: m.role, content: m.content }));

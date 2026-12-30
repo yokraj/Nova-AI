@@ -11,7 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.session import get_db
 from app.identity.infrastructure.rbac import PermissionChecker
-from app.memory.exceptions import MemoryNotFoundError
+from app.memory.exceptions import MemoryConflictError, MemoryNotFoundError
+from app.memory.memory_intelligence import find_exact_duplicate
 from app.memory.repository import MemoryRepository
 from app.memory.service import MemoryService
 from app.vector_memory.runtime import get_shared_embedding_provider, get_shared_vector_store
@@ -49,24 +50,19 @@ async def create_memory(
     db: AsyncSession = Depends(get_db),
     claims: dict = Depends(PermissionChecker("memory:write")),
 ) -> Any:
-    """Creates a new memory entry bound strictly to the authenticated user."""
+    """Creates a new memory entry bound strictly to the authenticated user (deduplicating active matches)."""
     owner_user_id = _require_owner_user_id(claims)
     service = _build_memory_service(db)
-    if schema.tags and "swarm_verified_outcome" in schema.tags:
-        norm_content = " ".join((schema.content or "").strip().lower().split())
-        existing = await service.search(
-            query="",
-            workspace=schema.workspace,
-            owner_user_id=owner_user_id,
-            limit=100,
-        )
-        for item in existing:
-            if (
-                not item.is_archived
-                and (item.project or None) == (schema.project or None)
-                and " ".join((item.content or "").strip().lower().split()) == norm_content
-            ):
-                return item
+    existing = await service.search(
+        query="",
+        workspace=schema.workspace,
+        owner_user_id=owner_user_id,
+        limit=100,
+    )
+    same_project = [item for item in existing if (item.project or None) == (schema.project or None)]
+    dup = find_exact_duplicate(same_project, schema.content)
+    if dup is not None:
+        return dup
     return await service.create_memory(schema, owner_user_id=owner_user_id)
 
 
@@ -172,14 +168,31 @@ async def update_memory(
     db: AsyncSession = Depends(get_db),
     claims: dict = Depends(PermissionChecker("memory:write")),
 ) -> Any:
-    """Updates fields of an existing memory entry owned by the authenticated user."""
+    """Updates fields of an existing memory entry owned by the authenticated user.
+
+    Never trusts a client-supplied explicit_user flag. Server-side protection enforces:
+    - Lower-confidence updates (confidence < 1.0) cannot overwrite pinned or higher-confidence memories (HTTP 409).
+    - Legitimate explicit owner edits (omitted confidence or confidence >= 1.0) are allowed.
+    """
     owner_user_id = _require_owner_user_id(claims)
     service = _build_memory_service(db)
+    # Derive intent strictly server-side from authenticated ownership & confidence
+    effective_explicit = schema.confidence is None or schema.confidence >= 1.0
     try:
-        return await service.update_memory(memory_id, schema, owner_user_id=owner_user_id)
+        return await service.update_memory(
+            memory_id,
+            schema,
+            owner_user_id=owner_user_id,
+            explicit_user=effective_explicit,
+        )
     except MemoryNotFoundError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Memory '{memory_id}' not found."
+        )
+    except MemoryConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": exc.message, **exc.details},
         )
 
 

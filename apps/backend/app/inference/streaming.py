@@ -14,6 +14,15 @@ from app.inference.config import InferenceConfig
 logger = structlog.get_logger(__name__)
 
 
+def should_enable_ollama_thinking(model_name: Optional[str]) -> bool:
+    """Returns True for qwen3:4b so Ollama separates message.thinking from message.content.
+
+    Known model limitation (M-01): installed qwen3:4b emits untagged internal monologue
+    directly into message.content when think=false. qwen3:8b respects think=false cleanly.
+    """
+    return (model_name or "").strip().lower().startswith("qwen3:4b")
+
+
 class StreamingEngine:
     """Enterprise SSE Token Streaming Engine."""
 
@@ -41,6 +50,7 @@ class StreamingEngine:
                 options["num_predict"] = max_tokens
 
             # Choose endpoint based on multi-turn history presence
+            enable_thinking = should_enable_ollama_thinking(target_model)
             if messages and len(messages) > 0:
                 endpoint = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
                 chat_messages = []
@@ -54,7 +64,7 @@ class StreamingEngine:
                     "model": target_model,
                     "messages": chat_messages,
                     "stream": True,
-                    "think": False,
+                    "think": enable_thinking,
                     "keep_alive": "15m",
                 }
                 if options:
@@ -66,7 +76,7 @@ class StreamingEngine:
                     "model": target_model,
                     "prompt": prompt,
                     "stream": True,
-                    "think": False,
+                    "think": enable_thinking,
                     "keep_alive": "15m",
                 }
                 if system_prompt:
@@ -77,7 +87,7 @@ class StreamingEngine:
 
             timeout = httpx.Timeout(connect=15.0, read=120.0, write=15.0, pool=15.0)
             idx = 0
-            is_thinking = False
+            saw_content = False
             try:
                 async with httpx.AsyncClient(timeout=timeout) as client:
                     async with client.stream("POST", endpoint, json=payload) as response:
@@ -98,34 +108,28 @@ class StreamingEngine:
                                 chunk = json.loads(line)
                                 if is_chat_api:
                                     msg = chunk.get("message", {})
-                                    thinking_tok = msg.get("thinking", "")
                                     response_tok = msg.get("content", "")
                                 else:
-                                    thinking_tok = chunk.get("thinking", "")
                                     response_tok = chunk.get("response", "")
                                 is_done = chunk.get("done", False)
 
-                                if thinking_tok:
-                                    if not is_thinking:
-                                        yield {"event": "token", "token_index": idx, "text": "<think>", "is_final": False}
-                                        idx += 1
-                                        is_thinking = True
-                                    yield {"event": "token", "token_index": idx, "text": thinking_tok, "is_final": False}
-                                    idx += 1
-
+                                # Never emit internal reasoning (thinking) tokens to UI, logs, or persistence
                                 if response_tok:
-                                    if is_thinking:
-                                        yield {"event": "token", "token_index": idx, "text": "</think>\n\n", "is_final": False}
-                                        idx += 1
-                                        is_thinking = False
+                                    saw_content = True
                                     yield {"event": "token", "token_index": idx, "text": response_tok, "is_final": False}
                                     idx += 1
 
                                 if is_done:
-                                    if is_thinking:
-                                        yield {"event": "token", "token_index": idx, "text": "</think>\n\n", "is_final": False}
-                                        idx += 1
-                                        is_thinking = False
+                                    if enable_thinking and not saw_content:
+                                        yield {
+                                            "event": "error",
+                                            "token_index": idx,
+                                            "text": "",
+                                            "error": "INCOMPLETE_REASONING_RESPONSE",
+                                            "message": f"Model '{target_model}' ended before producing a final answer.",
+                                            "is_final": True,
+                                        }
+                                        return
                                     yield {"event": "done", "token_index": idx, "text": "", "is_final": True}
                                     idx += 1
                                     break

@@ -43,3 +43,8 @@ class MemoryCompressionError(MemoryError):
 class MemoryAccessDeniedError(MemoryError):
     """Raised when RBAC or workspace isolation checks prevent memory access."""
     pass
+
+
+class MemoryConflictError(MemoryError):
+    """Raised when an update conflicts with a pinned or higher-confidence memory."""
+    pass

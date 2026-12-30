@@ -121,7 +121,11 @@ class MemoryRepository:
                     filters.append(MemoryEntryModel.user_id == user_id)
                 stmt = (
                     select(MemoryEntryModel)
-                    .options(selectinload(MemoryEntryModel.tags))
+                    .options(
+                        selectinload(MemoryEntryModel.tags),
+                        selectinload(MemoryEntryModel.source_relationships),
+                        selectinload(MemoryEntryModel.target_relationships),
+                    )
                     .where(and_(*filters))
                 )
                 res = await self.session.execute(stmt)

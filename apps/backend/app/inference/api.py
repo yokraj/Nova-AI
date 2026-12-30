@@ -269,6 +269,53 @@ async def execute_approved_tool(
     }
 
 
+@router.get("/local-status", status_code=status.HTTP_200_OK)
+async def get_local_model_status(
+    claims: dict = Depends(PermissionChecker("inference:chat")),
+) -> Any:
+    """Returns read-only local Ollama model inventory, residency, GPU/RAM, profiles, and metrics."""
+    from app.inference.config import InferenceConfig
+    from app.inference.gpu_scheduler import query_gpu, query_ram
+    from app.inference.model_profiles import (
+        list_inference_profiles,
+        query_ollama_installed_models,
+        query_ollama_resident_models,
+        runtime_metrics,
+    )
+
+    cfg = InferenceConfig()
+    installed = await query_ollama_installed_models(cfg.ollama_base_url)
+    resident = await query_ollama_resident_models(cfg.ollama_base_url)
+    gpus = query_gpu(cfg)
+    ram = query_ram()
+
+    return {
+        "default_model": cfg.default_model,
+        "explicit_only_models": ["qwen3:4b"],
+        "ollama_reachable": bool(installed["reachable"]),
+        "ollama_error": installed["error"],
+        "installed_models": installed["models"],
+        "resident_models": resident["models"],
+        "gpu": [
+            {
+                "gpu_id": g.gpu_id,
+                "device_name": g.device_name,
+                "vram_total_mb": g.vram_total_mb,
+                "vram_used_mb": g.vram_used_mb,
+                "vram_free_mb": g.vram_free_mb,
+            }
+            for g in gpus
+        ],
+        "ram": {
+            "total_mb": ram.total_mb,
+            "used_mb": ram.used_mb,
+            "available_mb": ram.available_mb,
+        },
+        "profiles": list_inference_profiles(),
+        "runtime_metrics": runtime_metrics.summary(),
+    }
+
+
 @router.post(
     "/approvals/{approval_id}/reject",
     response_model=ApprovalActionResponse,

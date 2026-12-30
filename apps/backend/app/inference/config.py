@@ -8,7 +8,9 @@ import os
 from typing import Optional
 from pydantic import BaseModel, Field
 
-DEFAULT_MODEL = "qwen3:4b"
+# qwen3:8b is the default chat model. The installed qwen3:4b tag emits untagged
+# internal reasoning directly into message.content when think=false (M-01).
+DEFAULT_MODEL = "qwen3:8b"
 FALLBACK_MODEL = "qwen3:8b"
 
 DEFAULT_GPU_NAME = "NVIDIA GeForce RTX 3050 6GB Laptop GPU"

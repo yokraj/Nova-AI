@@ -12,6 +12,7 @@ import httpx
 import structlog
 
 from app.inference.config import InferenceConfig
+from app.inference.streaming import should_enable_ollama_thinking
 from app.inference.provider_manager import ProviderManager
 from app.core.zero_cost_policy import ZeroCostPolicy, ZeroCostPolicyViolation
 
@@ -140,7 +141,7 @@ class ProviderRouter:
                     "messages": chat_messages,
                     "tools": tools,
                     "stream": False,
-                    "think": False,
+                    "think": should_enable_ollama_thinking(target_model),
                     "keep_alive": "15m",
                 }
                 if options:
@@ -210,7 +211,7 @@ class ProviderRouter:
                     "model": target_model,
                     "messages": chat_messages,
                     "stream": True,
-                    "think": False,
+                    "think": should_enable_ollama_thinking(target_model),
                     "keep_alive": "15m",
                 }
                 if options:
@@ -222,7 +223,7 @@ class ProviderRouter:
                     "model": target_model,
                     "prompt": prompt,
                     "stream": True,
-                    "think": False,
+                    "think": should_enable_ollama_thinking(target_model),
                     "keep_alive": "15m",
                 }
                 if system_prompt:

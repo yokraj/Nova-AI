@@ -12,16 +12,22 @@ import structlog
 
 from app.inference.repository import InferenceRepository
 from app.inference.chat_memory_rag import (
+    StreamingCitationFilter,
+    compute_shared_query_embedding,
+    format_untrusted_knowledge_context,
     format_untrusted_rag_context,
     handle_explicit_memory_command,
+    retrieve_chat_knowledge_context,
     retrieve_chat_memory_context,
+    sanitize_source_citations,
 )
 from app.memory.service import MemoryService
 from app.inference.model_registry import ModelRegistry
 from app.inference.provider_manager import ProviderManager
 from app.inference.provider_router import ProviderRouter
 from app.inference.model_router import ModelRouter
-from app.inference.gpu_scheduler import GPUScheduler
+from app.inference.gpu_scheduler import GPUScheduler, query_gpu, query_ram
+from app.inference.model_profiles import get_inference_profile, runtime_metrics
 from app.inference.streaming import StreamingEngine
 from app.inference.benchmark import InferenceBenchmarker
 from app.inference.health import InferenceHealthChecker
@@ -42,6 +48,35 @@ from app.inference.schemas import (
 )
 
 logger = structlog.get_logger(__name__)
+
+
+def _record_runtime_metric(
+    model: str,
+    latency_ms: float,
+    ttft_ms: Optional[float] = None,
+    completion_tokens: int = 0,
+    status: str = "ok",
+) -> None:
+    """Safely records one bounded runtime sample without fabricating missing measurements."""
+    try:
+        tps: Optional[float] = None
+        if completion_tokens > 0 and latency_ms > 0:
+            tps = round(completion_tokens / (latency_ms / 1000.0), 2)
+        gpus = query_gpu()
+        gpu0 = gpus[0] if gpus else None
+        ram = query_ram()
+        runtime_metrics.record(
+            model=model,
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+            tokens_per_sec=tps,
+            vram_used_mb=gpu0.vram_used_mb if gpu0 else None,
+            vram_free_mb=gpu0.vram_free_mb if gpu0 else None,
+            ram_available_mb=ram.available_mb if ram else None,
+            status=status,
+        )
+    except Exception:
+        pass
 
 
 _SHARED_MODEL_ROUTER: Optional[ModelRouter] = None
@@ -234,11 +269,19 @@ class InferenceService:
                 verification=explicit_mem["verification"],
             )
 
-        # 2.2 Bounded User-Scoped Semantic Memory Retrieval & Untrusted RAG Framing (V1.5.3 Phase 1-2)
+        # 2.2 Compute ONE shared 768-dim Nomic query embedding for both memory & knowledge (V1.7.0)
+        shared_query_vec = (
+            await compute_shared_query_embedding(prompt=request.prompt)
+            if (user_id and str(user_id).strip())
+            else None
+        )
+
+        # 2.3 Bounded User-Scoped Semantic Memory Retrieval & Untrusted RAG Framing (V1.5.3 Phase 1-2)
         memory_ctx = await retrieve_chat_memory_context(
             prompt=request.prompt,
             user_id=user_id,
             memory_service=self.memory_service,
+            query_vector=shared_query_vec,
         )
         rag_prompt, rag_system_prompt, rag_sources = format_untrusted_rag_context(
             prompt=request.prompt,
@@ -253,6 +296,26 @@ class InferenceService:
         }
         if memory_ctx.get("reason"):
             memory_rag_meta["reason"] = memory_ctx["reason"]
+
+        # 2.4 Separate Owner-Scoped Knowledge Document Retrieval (V1.6.9 / V1.7.0 shared embedding)
+        knowledge_ctx = await retrieve_chat_knowledge_context(
+            prompt=request.prompt,
+            user_id=user_id,
+            query_vector=shared_query_vec,
+        )
+        rag_prompt, rag_system_prompt, knowledge_sources = format_untrusted_knowledge_context(
+            prompt=rag_prompt,
+            passages=knowledge_ctx["passages"],
+            system_prompt=rag_system_prompt,
+        )
+        knowledge_rag_meta = {
+            "mode": knowledge_ctx["mode"],
+            "fallback_used": knowledge_ctx["fallback_used"],
+            "retrieved_count": len(knowledge_ctx["passages"]),
+            "sources": knowledge_sources,
+        }
+        if knowledge_ctx.get("reason"):
+            knowledge_rag_meta["reason"] = knowledge_ctx["reason"]
 
         # 3. Dynamic Local LLM Tool Calling Engine (F2.0.3)
         if request.tools_enabled:
@@ -286,6 +349,7 @@ class InferenceService:
             verification["summary"] = dynamic_res.verification_summary
             verification["execution_status"] = dynamic_res.status
             verification["memory_rag"] = memory_rag_meta
+            verification["knowledge_rag"] = knowledge_rag_meta
 
             log_record = await self.repository.save_request_log(
                 prompt=request.prompt,
@@ -302,6 +366,20 @@ class InferenceService:
                 completion_tokens=c_tokens,
                 ttft_ms=15.0,
             )
+            _record_runtime_metric(
+                model=model_name,
+                latency_ms=latency_ms,
+                ttft_ms=None,  # non-streaming does not measure real TTFT
+                completion_tokens=c_tokens,
+                status="ok",
+            )
+
+            allowed_source_ids = [
+                str(m.get("memory_id", "")) for m in memory_ctx.get("memories", []) if m.get("memory_id")
+            ] + [
+                str(k.get("chunk_id", "")) for k in knowledge_ctx.get("passages", []) if k.get("chunk_id")
+            ]
+            content = sanitize_source_citations(content, allowed_source_ids)
 
             return ChatInferenceResponse(
                 request_id=str(log_record.id),
@@ -394,14 +472,16 @@ class InferenceService:
 
         # 4. Provider Backend Execution with Multi-Turn Context
         try:
+            profile = get_inference_profile(task_category)
+            effective_max_tokens = request.max_tokens if request.max_tokens else profile.num_predict
             dispatch_res = await self.provider_router.dispatch_request(
                 provider=provider_name,
                 model=model_name,
                 prompt=effective_prompt,
                 messages=request.messages,
                 system_prompt=effective_system_prompt,
-                max_tokens=request.max_tokens,
-                temperature=request.temperature,
+                max_tokens=effective_max_tokens,
+                temperature=request.temperature if request.temperature is not None else profile.temperature,
             )
         finally:
             # 5. Release GPU Allocation
@@ -433,6 +513,20 @@ class InferenceService:
             completion_tokens=dispatch_res["completion_tokens"],
             ttft_ms=15.0,
         )
+        _record_runtime_metric(
+            model=model_name,
+            latency_ms=latency_ms,
+            ttft_ms=None,  # non-streaming does not measure real TTFT
+            completion_tokens=int(dispatch_res.get("completion_tokens") or 0),
+            status="ok",
+        )
+
+        allowed_source_ids = [
+            str(m.get("memory_id", "")) for m in memory_ctx.get("memories", []) if m.get("memory_id")
+        ] + [
+            str(k.get("chunk_id", "")) for k in knowledge_ctx.get("passages", []) if k.get("chunk_id")
+        ]
+        content = sanitize_source_citations(content, allowed_source_ids)
 
         return ChatInferenceResponse(
             request_id=str(log_record.id),
@@ -641,11 +735,19 @@ class StreamingService:
             "text": "",
         }
 
-        # 3. Bounded owner-scoped semantic memory retrieval & untrusted RAG framing
+        # 3. Compute ONE shared 768-dim Nomic query embedding for both memory & knowledge (V1.7.0)
+        shared_query_vec = (
+            await compute_shared_query_embedding(prompt=prompt)
+            if (user_id and str(user_id).strip())
+            else None
+        )
+
+        # 3.1 Bounded owner-scoped semantic memory retrieval & untrusted RAG framing
         memory_ctx = await retrieve_chat_memory_context(
             prompt=prompt,
             user_id=user_id,
             memory_service=self.memory_service,
+            query_vector=shared_query_vec,
         )
         rag_prompt, rag_system_prompt, rag_sources = format_untrusted_rag_context(
             prompt=prompt,
@@ -669,6 +771,37 @@ class StreamingService:
                 "status": "done",
                 "detail": "1 saved memory referenced" if retrieved_count == 1 else f"{retrieved_count} saved memories referenced",
                 "retrieved_count": retrieved_count,
+                "is_final": False,
+                "text": "",
+            }
+
+        # 3.2 Separate owner-scoped Knowledge document retrieval (V1.6.9 / V1.7.0 shared embedding)
+        knowledge_ctx = await retrieve_chat_knowledge_context(
+            prompt=prompt,
+            user_id=user_id,
+            query_vector=shared_query_vec,
+        )
+        rag_prompt, rag_system_prompt, knowledge_sources = format_untrusted_knowledge_context(
+            prompt=rag_prompt,
+            passages=knowledge_ctx["passages"],
+            system_prompt=rag_system_prompt,
+        )
+        k_count = len(knowledge_ctx["passages"])
+        knowledge_rag_meta: Dict[str, Any] = {
+            "mode": knowledge_ctx["mode"],
+            "fallback_used": knowledge_ctx["fallback_used"],
+            "retrieved_count": k_count,
+            "sources": knowledge_sources,
+        }
+        if knowledge_ctx.get("reason"):
+            knowledge_rag_meta["reason"] = knowledge_ctx["reason"]
+        if k_count > 0:
+            yield {
+                "event": "activity",
+                "stage": "searching_info",
+                "status": "done",
+                "detail": "1 document passage referenced" if k_count == 1 else f"{k_count} document passages referenced",
+                "retrieved_count": k_count,
                 "is_final": False,
                 "text": "",
             }
@@ -851,9 +984,18 @@ class StreamingService:
             "text": "",
         }
 
+        allowed_source_ids = [
+            str(m.get("memory_id", "")) for m in memory_ctx.get("memories", []) if m.get("memory_id")
+        ] + [
+            str(k.get("chunk_id", "")) for k in knowledge_ctx.get("passages", []) if k.get("chunk_id")
+        ]
+        citation_filter = StreamingCitationFilter(allowed_source_ids)
+        stream_profile = get_inference_profile("chat")
+        effective_max_tokens = max_tokens if max_tokens else stream_profile.num_predict
         accumulated: List[str] = []
         stream_errored = False
         stream_cancelled = False
+        ttft_ms: Optional[float] = None
         last_idx = 0
 
         async for chunk in self.streaming_engine.stream_tokens(
@@ -862,17 +1004,29 @@ class StreamingService:
             provider,
             messages=messages,
             system_prompt=effective_system_prompt,
-            max_tokens=max_tokens,
+            max_tokens=effective_max_tokens,
             is_disconnected=is_disconnected,
         ):
             ev_type = chunk.get("event", "token")
             last_idx = int(chunk.get("token_index", last_idx))
             if ev_type == "cancelled":
                 stream_cancelled = True
+                flushed = citation_filter.flush()
+                if flushed:
+                    if ttft_ms is None:
+                        ttft_ms = round((time.perf_counter() - t0) * 1000, 2)
+                    accumulated.append(flushed)
+                    yield {"event": "token", "token_index": last_idx, "text": flushed, "is_final": False}
                 yield chunk
                 break
             if ev_type == "error":
                 stream_errored = True
+                flushed = citation_filter.flush()
+                if flushed:
+                    if ttft_ms is None:
+                        ttft_ms = round((time.perf_counter() - t0) * 1000, 2)
+                    accumulated.append(flushed)
+                    yield {"event": "token", "token_index": last_idx, "text": flushed, "is_final": False}
                 yield {
                     "event": "activity",
                     "stage": "thinking",
@@ -883,16 +1037,42 @@ class StreamingService:
                 yield chunk
                 break
             if ev_type == "token" and chunk.get("text"):
-                accumulated.append(str(chunk["text"]))
-                yield chunk
+                safe_text = citation_filter.push(str(chunk["text"]))
+                if safe_text:
+                    if ttft_ms is None:
+                        ttft_ms = round((time.perf_counter() - t0) * 1000, 2)
+                    accumulated.append(safe_text)
+                    yield {**chunk, "text": safe_text}
 
         if stream_cancelled or stream_errored:
+            _record_runtime_metric(
+                model=model,
+                latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                ttft_ms=ttft_ms,
+                completion_tokens=int(len("".join(accumulated).split()) * 1.3),
+                status="cancelled" if stream_cancelled else "error",
+            )
             return
+
+        flushed = citation_filter.flush()
+        if flushed:
+            if ttft_ms is None:
+                ttft_ms = round((time.perf_counter() - t0) * 1000, 2)
+            accumulated.append(flushed)
+            last_idx += 1
+            yield {"event": "token", "token_index": last_idx, "text": flushed, "is_final": False}
 
         full_text = "".join(accumulated)
         latency_ms = round((time.perf_counter() - t0) * 1000, 2)
         p_tokens = int(len(prompt.split()) * 1.3)
         c_tokens = int(len(full_text.split()) * 1.3)
+        _record_runtime_metric(
+            model=model,
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+            completion_tokens=c_tokens,
+            status="ok",
+        )
         try:
             await self.repository.save_request_log(
                 prompt=prompt,

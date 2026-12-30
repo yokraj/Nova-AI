@@ -80,12 +80,13 @@ $env:PYTHONPATH = "$BackendDir;$SitePackages"
 Write-Output "Using Python: $PythonExe"
 Write-Output "Using packages: $SitePackages"
 try {
-    & $PythonExe -c "import fastapi, uvicorn, sqlalchemy, aiosqlite, httpx, jose, passlib, app.main" 2>$null
+    $ImportOut = & $PythonExe -c "import fastapi, uvicorn, sqlalchemy, aiosqlite, httpx, jose, passlib, app.main" 2>&1
     if ($LASTEXITCODE -ne 0) {
-        throw "Dependency import check returned exit code $LASTEXITCODE"
+        $ErrText = ($ImportOut | Out-String).Trim()
+        throw "Dependency import check returned exit code $LASTEXITCODE.`n$ErrText"
     }
 } catch {
-    Write-Error "Backend dependency verification failed: $($_.Exception.Message). Run uv sync --locked --no-dev with UV_PROJECT_ENVIRONMENT=$BackendDir\.venv-recovery."
+    Write-Error "Backend dependency verification failed: $($_.Exception.Message)"
     exit 1
 }
 

@@ -445,6 +445,64 @@ contextBridge.exposeInMainWorld('novaDesktop', {
     return ipcRenderer.invoke('nova:conversations:delete', conversationId);
   },
 
+  listKnowledgeDocuments: (options?: {
+    workspace?: string;
+    limit?: number;
+  }): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }> => ipcRenderer.invoke('nova:rag:list-documents', options),
+
+  getKnowledgeDocument: (
+    docId: string
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }> => ipcRenderer.invoke('nova:rag:get-document', docId),
+
+  ingestKnowledgeDocument: (payload: {
+    filename: string;
+    title?: string;
+    content_text?: string;
+    content_base64?: string;
+    workspace?: string;
+  }): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }> => ipcRenderer.invoke('nova:rag:ingest-document', payload),
+
+  deleteKnowledgeDocument: (
+    docId: string
+  ): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }> => ipcRenderer.invoke('nova:rag:delete-document', docId),
+
+  searchKnowledgeDocuments: (payload: {
+    query: string;
+    workspace?: string;
+    limit?: number;
+    min_similarity?: number;
+  }): Promise<{
+    ok: boolean;
+    status?: number;
+    data?: Record<string, unknown>;
+    error?: string;
+    message?: string;
+  }> => ipcRenderer.invoke('nova:rag:search-documents', payload),
+
   toggleCompanionPetWindow: (): Promise<{ ok: boolean; visible: boolean }> =>
     ipcRenderer.invoke('nova:companion:toggle-pet'),
 

@@ -5,6 +5,7 @@ import { KnowledgeEntity } from '../types/knowledge';
 import KnowledgeEntityCard from './KnowledgeEntityCard';
 import KnowledgeGraphView from './KnowledgeGraphView';
 import KnowledgePathExplanationModal from './KnowledgePathExplanationModal';
+import KnowledgeDocumentsPanel from './KnowledgeDocumentsPanel';
 import { knowledgeApiService } from '../../../services/api/knowledgeApiService';
 import { PersistenceStatusIndicator, PersistenceState } from '../../../components/PersistenceStatusIndicator';
 
@@ -81,6 +82,9 @@ export const KnowledgeWorkspace: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* V1.6.8.1 Private Local Knowledge Documents */}
+      <KnowledgeDocumentsPanel />
 
       {/* Natural Language Knowledge Search */}
       <div className="relative max-w-2xl">

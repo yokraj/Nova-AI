@@ -35,10 +35,29 @@ export function useConversationState() {
   const [historyError, setHistoryError] = useState<string | null>(null);
 
   const activeConvIdRef = useRef<string | null>('conv-01');
+  const conversationsRef = useRef<ConversationItem[]>(MOCK_CONVERSATIONS);
+  const userNavigatedRef = useRef(false);
   const loadSeqRef = useRef(0);
   useEffect(() => {
     activeConvIdRef.current = activeConversationId;
   }, [activeConversationId]);
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  const setActiveConversationIdSync = useCallback(
+    (next: string | null | ((prev: string | null) => string | null)) => {
+      if (typeof next === 'function') {
+        const computed = next(activeConvIdRef.current);
+        activeConvIdRef.current = computed;
+        setActiveConversationId(computed);
+      } else {
+        activeConvIdRef.current = next;
+        setActiveConversationId(next);
+      }
+    },
+    []
+  );
 
   const notifySidebarUpdated = () => {
     if (typeof window !== 'undefined') {
@@ -62,11 +81,11 @@ export function useConversationState() {
       }
       setHistoryError(null);
       const mappedMsgs = mapApiMessages(result.messages);
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.id === convId ? { ...c, messages: mappedMsgs, messageCount: mappedMsgs.length } : c
-        )
+      const updated = conversationsRef.current.map((c) =>
+        c.id === convId ? { ...c, messages: mappedMsgs, messageCount: mappedMsgs.length } : c
       );
+      conversationsRef.current = updated;
+      setConversations(updated);
       setPersistenceState('PERSISTED');
     } catch {
       if (seq === loadSeqRef.current && activeConvIdRef.current === convId) {
@@ -105,13 +124,36 @@ export function useConversationState() {
             status: (rc.status as ConversationItem['status']) || 'active',
             messages: [],
           }));
-          setConversations(mapped);
+          // Preserve any local drafts or in-flight conversations created while initial load ran
+          const remoteIds = new Set(mapped.map((c) => c.id));
+          const localDraftsOrNew = conversationsRef.current.filter(
+            (c) =>
+              !remoteIds.has(c.id) &&
+              (!isPersistedConversationId(c.id) || c.messages.length > 0) &&
+              !c.id.startsWith('conv-0')
+          );
+          const merged =
+            localDraftsOrNew.length > 0 ? [...localDraftsOrNew, ...mapped] : mapped;
+          conversationsRef.current = merged;
+          setConversations(merged);
+
+          const curActive = activeConvIdRef.current;
+          const hasDraftOrUserNav =
+            userNavigatedRef.current ||
+            (typeof curActive === 'string' &&
+              !curActive.startsWith('conv-0') &&
+              !isPersistedConversationId(curActive));
+
+          if (hasDraftOrUserNav) {
+            setPersistenceState('PERSISTED');
+            return;
+          }
+
           const target =
-            pendingSelect && mapped.some((c) => c.id === pendingSelect)
+            pendingSelect && merged.some((c) => c.id === pendingSelect)
               ? pendingSelect
-              : mapped[0].id;
-          activeConvIdRef.current = target;
-          setActiveConversationId(target);
+              : merged[0].id;
+          setActiveConversationIdSync(target);
           setPersistenceState('PERSISTED');
           await loadMessagesForConversation(target);
         } else {
@@ -132,19 +174,20 @@ export function useConversationState() {
 
   // Defer backend persistence until the first message is actually sent so clicking
   // "New chat" (even repeatedly) never creates empty database rows.
+  // Never mutate refs or call setState inside a React functional updater.
   const createNewConversation = useCallback((initialTitle?: unknown): string => {
+    userNavigatedRef.current = true;
     const title =
       typeof initialTitle === 'string' && initialTitle.trim()
         ? initialTitle.trim().slice(0, 255)
         : 'New Conversation';
 
-    // Reuse an existing empty in-memory draft if one is already active or created
-    const existingDraft = conversations.find(
+    // Reuse an existing empty in-memory draft if one is already created
+    const existingDraft = conversationsRef.current.find(
       (c) => !isPersistedConversationId(c.id) && c.messages.length === 0
     );
     if (existingDraft) {
-      activeConvIdRef.current = existingDraft.id;
-      setActiveConversationId(existingDraft.id);
+      setActiveConversationIdSync(existingDraft.id);
       setHistoryError(null);
       return existingDraft.id;
     }
@@ -159,23 +202,13 @@ export function useConversationState() {
       status: 'active',
       messages: [],
     };
-    setConversations((prev) => {
-      // Double-check inside functional updater to guard against rapid clicks
-      const draft = prev.find(
-        (c) => !isPersistedConversationId(c.id) && c.messages.length === 0
-      );
-      if (draft) {
-        activeConvIdRef.current = draft.id;
-        setActiveConversationId(draft.id);
-        return prev;
-      }
-      activeConvIdRef.current = tempId;
-      setActiveConversationId(tempId);
-      return [newConv, ...prev];
-    });
+    const nextList = [newConv, ...conversationsRef.current];
+    conversationsRef.current = nextList;
+    setActiveConversationIdSync(tempId);
+    setConversations(nextList);
     setHistoryError(null);
     return tempId;
-  }, [conversations]);
+  }, [setActiveConversationIdSync]);
 
   // Connect Sidebar navigation events (`nova:new-conversation` & `nova:select-conversation`)
   useEffect(() => {
@@ -191,8 +224,8 @@ export function useConversationState() {
       } catch {
         // Ignore storage errors
       }
-      activeConvIdRef.current = targetId;
-      setActiveConversationId(targetId);
+      userNavigatedRef.current = true;
+      setActiveConversationIdSync(targetId);
       setHistoryError(null);
       void loadMessagesForConversation(targetId);
     };
@@ -202,16 +235,15 @@ export function useConversationState() {
       window.removeEventListener('nova:new-conversation', onNew);
       window.removeEventListener('nova:select-conversation', onSelect);
     };
-  }, [createNewConversation, loadMessagesForConversation]);
+  }, [createNewConversation, loadMessagesForConversation, setActiveConversationIdSync]);
 
   const deleteConversation = async (id: string) => {
-    setConversations((prev) => {
-      const remaining = prev.filter((c) => c.id !== id);
-      if (activeConversationId === id) {
-        setActiveConversationId(remaining.length > 0 ? remaining[0].id : null);
-      }
-      return remaining;
-    });
+    const remaining = conversationsRef.current.filter((c) => c.id !== id);
+    conversationsRef.current = remaining;
+    setConversations(remaining);
+    if (activeConvIdRef.current === id) {
+      setActiveConversationIdSync(remaining.length > 0 ? remaining[0].id : null);
+    }
     if (isPersistedConversationId(id)) {
       await conversationApiService.deleteConversation(id);
       notifySidebarUpdated();
@@ -230,9 +262,11 @@ export function useConversationState() {
 
   return {
     conversations,
+    conversationsRef,
     setConversations,
     activeConversationId,
-    setActiveConversationId,
+    activeConvIdRef,
+    setActiveConversationId: setActiveConversationIdSync,
     activeConversation,
     isStreaming,
     setIsStreaming,

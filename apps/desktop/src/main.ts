@@ -1685,6 +1685,116 @@ function registerIpcHandlers(): void {
     }
     return invokeConvApi(`/api/v1/conversations/${conversationId}`, { method: 'DELETE' });
   });
+
+  // ===========================================================================
+  // V1.6.8.1 Authenticated Knowledge Document IPC (BackendAuthManager only)
+  // ===========================================================================
+  const RAG_DOC_ID_RE = /^doc_[0-9a-f]{32}$/i;
+  const invokeRagApi = async (apiPath: string, init?: RequestInit) => {
+    if (!backendAuth.getStatus().authenticated) {
+      return { ok: false, status: 401, error: 'UNAUTHENTICATED', message: 'Sign in to access your documents.' };
+    }
+    try {
+      const res = await backendAuth.fetchWithAuth(apiPath, init);
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const detail = data && typeof data === 'object' ? (data as Record<string, unknown>).detail : null;
+        let code = `HTTP_${res.status}`;
+        let message = 'Request failed.';
+        if (detail && typeof detail === 'object') {
+          const d = detail as Record<string, unknown>;
+          if (typeof d.code === 'string') code = d.code;
+          if (typeof d.message === 'string') message = d.message;
+        } else if (typeof detail === 'string') {
+          message = detail;
+        }
+        return { ok: false, status: res.status, error: code, message };
+      }
+      return { ok: true, status: res.status, data };
+    } catch {
+      return { ok: false, status: 0, error: 'BACKEND_UNAVAILABLE', message: 'Unable to reach Nova backend.' };
+    }
+  };
+
+  ipcMain.handle('nova:rag:list-documents', async (event, options?: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    const params = new URLSearchParams();
+    if (options && typeof options === 'object') {
+      const opts = options as Record<string, unknown>;
+      if (typeof opts.workspace === 'string' && opts.workspace.trim()) {
+        params.set('workspace', opts.workspace.trim().slice(0, 128));
+      }
+      if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) {
+        params.set('limit', String(Math.max(1, Math.min(500, Math.floor(opts.limit)))));
+      }
+    }
+    const qs = params.toString();
+    return invokeRagApi(`/api/v1/rag/documents${qs ? `?${qs}` : ''}`, { method: 'GET' });
+  });
+
+  ipcMain.handle('nova:rag:get-document', async (event, docId: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    if (typeof docId !== 'string' || !RAG_DOC_ID_RE.test(docId)) {
+      return { ok: false, status: 400, error: 'INVALID_DOCUMENT_ID' };
+    }
+    return invokeRagApi(`/api/v1/rag/documents/${docId}`, { method: 'GET' });
+  });
+
+  ipcMain.handle('nova:rag:ingest-document', async (event, payload: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, status: 400, error: 'INVALID_PAYLOAD' };
+    }
+    const p = payload as Record<string, unknown>;
+    const filename = typeof p.filename === 'string' ? p.filename.trim().slice(0, 255) : '';
+    if (!filename) return { ok: false, status: 400, error: 'INVALID_FILENAME' };
+    const body: Record<string, unknown> = {
+      filename,
+      workspace: typeof p.workspace === 'string' && p.workspace.trim() ? p.workspace.trim().slice(0, 128) : 'Nova',
+    };
+    if (typeof p.title === 'string' && p.title.trim()) body.title = p.title.trim().slice(0, 255);
+    if (typeof p.content_text === 'string') body.content_text = p.content_text;
+    if (typeof p.content_base64 === 'string') body.content_base64 = p.content_base64;
+    if (typeof body.content_text !== 'string' && typeof body.content_base64 !== 'string') {
+      return { ok: false, status: 400, error: 'EMPTY_PAYLOAD' };
+    }
+    return invokeRagApi('/api/v1/rag/documents/ingest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  });
+
+  ipcMain.handle('nova:rag:delete-document', async (event, docId: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    if (typeof docId !== 'string' || !RAG_DOC_ID_RE.test(docId)) {
+      return { ok: false, status: 400, error: 'INVALID_DOCUMENT_ID' };
+    }
+    return invokeRagApi(`/api/v1/rag/documents/${docId}`, { method: 'DELETE' });
+  });
+
+  ipcMain.handle('nova:rag:search-documents', async (event, payload: unknown) => {
+    if (!isAuthorizedSender(event)) return { ok: false, status: 403, error: 'UNAUTHORIZED_SENDER' };
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, status: 400, error: 'INVALID_PAYLOAD' };
+    }
+    const p = payload as Record<string, unknown>;
+    const query = typeof p.query === 'string' ? p.query.trim().slice(0, 500) : '';
+    if (!query) return { ok: false, status: 400, error: 'INVALID_QUERY' };
+    const body: Record<string, unknown> = {
+      query,
+      workspace: typeof p.workspace === 'string' && p.workspace.trim() ? p.workspace.trim().slice(0, 128) : 'Nova',
+      limit: typeof p.limit === 'number' && Number.isFinite(p.limit) ? Math.max(1, Math.min(20, Math.floor(p.limit))) : 5,
+    };
+    if (typeof p.min_similarity === 'number' && Number.isFinite(p.min_similarity)) {
+      body.min_similarity = Math.max(0, Math.min(1, p.min_similarity));
+    }
+    return invokeRagApi('/api/v1/rag/documents/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  });
 }
 
 app.whenReady().then(() => {

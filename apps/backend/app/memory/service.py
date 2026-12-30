@@ -58,7 +58,7 @@ class MemoryService:
             vector_store=vector_store,
             embedding_provider=embedding_provider,
         )
-        self.cleaner = MemoryCleaner(repository=repository)
+        self.cleaner = MemoryCleaner(repository=repository, vector_store=vector_store)
         self.indexer = MemoryIndexer(repository=repository)
         self.stats_tracker = MemoryStatisticsTracker(repository=repository)
         logger.info("memory_service_initialized")
@@ -81,10 +81,16 @@ class MemoryService:
         return self.search_engine._to_response(entry)
 
     async def update_memory(
-        self, memory_id: str, schema: MemoryEntryUpdate, owner_user_id: Optional[str] = None
+        self,
+        memory_id: str,
+        schema: MemoryEntryUpdate,
+        owner_user_id: Optional[str] = None,
+        explicit_user: bool = False,
     ) -> MemoryEntryResponse:
-        """Updates a memory entry (owner-scoped)."""
-        return await self.memory_manager.update_memory(memory_id, schema, owner_user_id=owner_user_id)
+        """Updates a memory entry (owner-scoped) with pinned/confidence protection."""
+        return await self.memory_manager.update_memory(
+            memory_id, schema, owner_user_id=owner_user_id, explicit_user=explicit_user
+        )
 
     async def delete_memory(self, memory_id: str, owner_user_id: Optional[str] = None) -> bool:
         """Deletes a memory entry (owner-scoped)."""
