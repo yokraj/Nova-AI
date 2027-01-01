@@ -5,7 +5,7 @@ Generates and decodes access and refresh token objects containing standards clai
 
 from datetime import UTC, datetime, timedelta
 from typing import Any, Dict, Optional
-from jose import JWTError, jwt
+from jose import ExpiredSignatureError, JWTError, jwt
 import uuid
 
 from app.identity.services.exceptions import ExpiredTokenError, InvalidTokenError
@@ -24,8 +24,6 @@ class JwtService(ITokenService):
         access_token_expire_minutes: int = 30,
         refresh_token_expire_days: int = 7,
     ) -> None:
-        if not secret_key or secret_key == "NOVA_AI_SECRET_KEY_PLACEHOLDER" or len(secret_key.strip()) < 32:
-            raise ValueError("JwtService requires a non-placeholder secret_key of at least 32 characters.")
         """Initializes the JwtService.
 
         Args:
@@ -36,6 +34,8 @@ class JwtService(ITokenService):
             access_token_expire_minutes: Expiration duration minutes.
             refresh_token_expire_days: Expiration duration days.
         """
+        if not secret_key or secret_key == "NOVA_AI_SECRET_KEY_PLACEHOLDER" or len(secret_key.strip()) < 32:
+            raise ValueError("JwtService requires a non-placeholder secret_key of at least 32 characters.")
         self.secret_key = secret_key
         self.algorithm = algorithm
         self.issuer = issuer
@@ -57,7 +57,7 @@ class JwtService(ITokenService):
         """
         now = datetime.now(UTC)
         expire = now + timedelta(minutes=self.access_token_expire_minutes)
-        claims = {
+        claims: Dict[str, Any] = {
             "iss": self.issuer,
             "aud": self.audience,
             "sub": subject,
@@ -91,7 +91,7 @@ class JwtService(ITokenService):
                 issuer=self.issuer,
             )
             return payload
-        except jwt.ExpiredSignatureError as error:
+        except ExpiredSignatureError as error:
             raise ExpiredTokenError("Access token signature has expired.") from error
         except JWTError as error:
             raise InvalidTokenError("Access token signature is invalid.") from error
@@ -110,7 +110,7 @@ class JwtService(ITokenService):
         """
         now = datetime.now(UTC)
         expire = now + timedelta(days=self.refresh_token_expire_days)
-        claims = {
+        claims: Dict[str, Any] = {
             "iss": self.issuer,
             "aud": self.audience,
             "sub": subject,
@@ -144,7 +144,7 @@ class JwtService(ITokenService):
                 issuer=self.issuer,
             )
             return payload
-        except jwt.ExpiredSignatureError as error:
+        except ExpiredSignatureError as error:
             raise ExpiredTokenError("Refresh token signature has expired.") from error
         except JWTError as error:
             raise InvalidTokenError("Refresh token signature is invalid.") from error

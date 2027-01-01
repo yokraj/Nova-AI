@@ -1,0 +1,14 @@
+{
+  "pythonVersion": "3.12",
+  "pythonPlatform": "Windows",
+  "venvPath": "apps/backend",
+  "venv": ".venv-recovery",
+  "include": [
+    "apps/backend/app"
+  ],
+  "extraPaths": [
+    "apps/backend",
+    "apps/backend/.venv-recovery/Lib/site-packages"
+  ],
+  "typeCheckingMode": "basic"
+}

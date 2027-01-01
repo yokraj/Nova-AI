@@ -179,6 +179,26 @@ export async function executeRealStreamingResponse(
         const src = String(args.source_path || '');
         const dst = args.destination_path ? ` → "${String(args.destination_path)}"` : '';
         title = `Perform file operation "${op}" on "${src}"${dst}?`;
+      } else if (toolName === 'browser_navigate') {
+        const navUrl = String(args.url || args.parameters?.url || '').trim();
+        title = navUrl ? `Open ${navUrl} in visible Chrome?` : 'Navigate visible Chrome to requested URL?';
+      } else if (toolName === 'browser_click') {
+        const target = String(args.target || args.parameters?.target || '').trim();
+        title = target ? `Click element "${target}" in visible Chrome?` : 'Click element in visible Chrome?';
+      } else if (toolName === 'browser_type') {
+        const target = String(args.target || args.parameters?.target || '').trim();
+        const txt = String(args.text || args.parameters?.text || args.value || args.parameters?.value || '').trim();
+        title = txt
+          ? `Type "${txt.slice(0, 80)}" into "${target || 'input'}" in visible Chrome?`
+          : `Type into "${target || 'input'}" in visible Chrome?`;
+      } else if (toolName === 'browser_press_key') {
+        const key = String(args.key || args.parameters?.key || '').trim();
+        title = key ? `Press key "${key}" in visible Chrome?` : 'Press key in visible Chrome?';
+      } else if (toolName === 'browser_download') {
+        const dlUrl = String(args.url || args.parameters?.url || '').trim();
+        title = dlUrl ? `Download ${dlUrl}?` : 'Download file in visible Chrome?';
+      } else if (typeof pendingCall.action_description === 'string' && pendingCall.action_description.trim()) {
+        title = pendingCall.action_description.trim();
       } else {
         title = `Execute ${toolName} (${toolAction}) on this Windows machine?`;
       }

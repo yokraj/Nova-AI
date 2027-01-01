@@ -1,0 +1,14 @@
+{
+  "pythonVersion": "3.12",
+  "pythonPlatform": "Windows",
+  "venvPath": ".",
+  "venv": ".venv-recovery",
+  "include": [
+    "app"
+  ],
+  "extraPaths": [
+    ".",
+    ".venv-recovery/Lib/site-packages"
+  ],
+  "typeCheckingMode": "basic"
+}

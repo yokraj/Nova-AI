@@ -145,8 +145,11 @@ class SecurityService:
                 "Refresh token reuse detected! Revoking entire token family."
             )
 
-        # Lifetime verification
-        if token_record.expires_at < datetime.now(UTC):
+        # Lifetime verification (SQLite may return naive UTC datetimes)
+        expires_at = token_record.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at < datetime.now(UTC):
             raise ExpiredTokenError("Refresh token has expired.")
 
         # Revoke old token

@@ -265,6 +265,10 @@ class ChromeCDPBrowserProvider:
         safe_url = validate_safe_browser_url(url, allow_about_blank=True, allow_loopback=self.allow_loopback)
         ws_url = await self._get_page_ws_url()
         await self._send_cdp("Page.navigate", {"url": safe_url}, target_ws_url=ws_url)
+        try:
+            await self._send_cdp("Page.bringToFront", {}, target_ws_url=ws_url)
+        except Exception:
+            pass
         await asyncio.sleep(1.0)
         logger.info("CDP navigated to URL", url=safe_url)
 
